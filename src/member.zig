@@ -44,8 +44,6 @@ pub const Member = struct {
         return self.client.cache.presences.get(key);
     }
 
-    /// Membro do cache, se presente (guild_members habilitado). Sem cache ou
-    /// sem a entrada, retorna null e o chamador recorre ao REST.
     fn cachedMember(self: Member) ?*const schema.GuildMember {
         const guild = std.fmt.parseInt(u64, self.guild_id, 10) catch return null;
         const user = std.fmt.parseInt(u64, self.user_id, 10) catch return null;
@@ -53,9 +51,6 @@ pub const Member = struct {
     }
 
     pub fn permissions(self: Member, guild_roles: []const schema.Role, owner_id: []const u8) !u64 {
-        // Cache-first (mesmo modelo do discord.js `GuildMember.permissions`):
-        // evita uma requisição REST + parse por checagem. O cache é mantido
-        // pelos eventos de gateway; sem a entrada, cai para o REST como antes.
         if (self.cachedMember()) |member| {
             return permission.resolveMember(guild_roles, member.*, owner_id);
         }

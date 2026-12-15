@@ -14,7 +14,7 @@ pub const Snowflake = struct {
     }
 
     pub fn fromTimestampMs(timestamp_ms: u64) Snowflake {
-        return .{ .value = (timestamp_ms - discord_epoch) << 22 };
+        return .{ .value = (timestamp_ms -| discord_epoch) << 22 };
     }
 
     pub fn timestampMs(self: Snowflake) u64 {

@@ -180,10 +180,10 @@ pub fn of(comptime flags: anytype) u64 {
 
 fn toBits(comptime f: anytype) u64 {
     const FT = @TypeOf(f);
-    if (FT == Bits) return @intFromEnum(f);
+    if (FT == Bits) return @backingInt(f);
     if (FT == u64 or FT == comptime_int) return f;
     const b: Bits = f;
-    return @intFromEnum(b);
+    return @backingInt(b);
 }
 
 pub fn has(value: u64, flag: u64) bool {
@@ -204,9 +204,7 @@ pub fn applyOverwrite(bits: u64, allow: u64, deny: u64) u64 {
 
 pub fn compareRolePositions(a: schema.Role, b: schema.Role) std.math.Order {
     if (a.position != b.position) return std.math.order(a.position, b.position);
-    // Snowflakes são decimais sem zeros à esquerda: o mais longo é o maior;
-    // em igual comprimento, a ordem lexicográfica equivale à numérica.
-    // Evita parseInt por comparação (comparador de sort é caminho quente).
+
     if (a.id.len != b.id.len) return std.math.order(a.id.len, b.id.len);
     return std.mem.order(u8, a.id, b.id);
 }
@@ -215,7 +213,7 @@ pub fn resolveChannelPermissions(base: u64, user_id: []const u8, role_ids: []con
     if (has(base, administrator)) return all();
     var bits = base;
     for (overwrites) |o| {
-        if (o.type != @intFromEnum(schema.OverwriteType.role)) continue;
+        if (o.type != @backingInt(schema.OverwriteType.role)) continue;
         if (!std.mem.eql(u8, o.id, guild_id)) continue;
         bits = applyOverwrite(bits, parse(o.allow), parse(o.deny));
     }
@@ -223,7 +221,7 @@ pub fn resolveChannelPermissions(base: u64, user_id: []const u8, role_ids: []con
     var deny: u64 = 0;
     for (role_ids) |role_id| {
         for (overwrites) |o| {
-            if (o.type != @intFromEnum(schema.OverwriteType.role)) continue;
+            if (o.type != @backingInt(schema.OverwriteType.role)) continue;
             if (!std.mem.eql(u8, o.id, role_id)) continue;
             allow |= parse(o.allow);
             deny |= parse(o.deny);
@@ -231,7 +229,7 @@ pub fn resolveChannelPermissions(base: u64, user_id: []const u8, role_ids: []con
     }
     bits = (bits & ~deny) | allow;
     for (overwrites) |o| {
-        if (o.type != @intFromEnum(schema.OverwriteType.member)) continue;
+        if (o.type != @backingInt(schema.OverwriteType.member)) continue;
         if (!std.mem.eql(u8, o.id, user_id)) continue;
         bits = applyOverwrite(bits, parse(o.allow), parse(o.deny));
     }
@@ -242,9 +240,7 @@ pub fn resolveMember(roles: []const schema.Role, member: schema.GuildMember, own
     const user = member.user orelse return 0;
     if (std.mem.eql(u8, user.id, owner_id)) return all();
     var bits: u64 = 0;
-    // Varre os cargos da guild testando a participação do membro no laço
-    // interno (member.roles é curto): parse das permissões só em matches,
-    // em vez de 1 parse por cargo do membro em cada scan da guild.
+
     for (roles) |role| {
         for (member.roles) |role_id| {
             if (std.mem.eql(u8, role.id, role_id)) {

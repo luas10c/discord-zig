@@ -84,9 +84,9 @@ test "applyOverwrite denies then allows" {
 
 test "resolveChannelPermissions follows docs order" {
     const overwrites = [_]schema.PermissionOverwrite{
-        .{ .id = "10", .@"type" = 0, .allow = "0", .deny = "2048" },
-        .{ .id = "20", .@"type" = 0, .allow = "2048", .deny = "0" },
-        .{ .id = "5", .@"type" = 1, .allow = "0", .deny = "1024" },
+        .{ .id = "10", .type = 0, .allow = "0", .deny = "2048" },
+        .{ .id = "20", .type = 0, .allow = "2048", .deny = "0" },
+        .{ .id = "5", .type = 1, .allow = "0", .deny = "1024" },
     };
     const base = permission.view_channel | permission.send_messages | permission.manage_messages;
     const resolved = permission.resolveChannelPermissions(base, "5", &.{ "10", "20" }, "10", &overwrites);

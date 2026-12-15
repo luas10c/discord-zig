@@ -33,6 +33,7 @@ pub const Channels = struct {
 pub const Channel = struct {
     client: *client_mod.Client,
     id: []const u8,
+    guild_id: ?[]const u8 = null,
     messages: Messages = .{},
     permissionOverwrites: PermissionOverwrites = .{},
     invites: Invites = .{},
@@ -41,6 +42,20 @@ pub const Channel = struct {
 
     pub fn init(client: *client_mod.Client, id: []const u8) Channel {
         return .{ .client = client, .id = id };
+    }
+
+    pub fn initWithGuild(client: *client_mod.Client, guild_id: []const u8, id: []const u8) Channel {
+        return .{ .client = client, .id = id, .guild_id = guild_id };
+    }
+
+    pub fn joinVoice(self: Channel, self_mute: bool, self_deaf: bool) !@import("./voice.zig").VoiceConnection {
+        const gid = self.guild_id orelse return error.MissingGuildId;
+        return self.client.joinVoiceChannel(.{
+            .guild_id = gid,
+            .channel_id = self.id,
+            .self_mute = self_mute,
+            .self_deaf = self_deaf,
+        });
     }
 
     pub fn fetch(self: Channel) !std.json.Parsed(schema.Channel) {
@@ -141,6 +156,11 @@ pub const Messages = struct {
         return c.client.rest.unpinMessage(c.id, message_id, reason);
     }
 
+    pub fn fetchPinned(self: *Messages, before: ?[]const u8, limit: u32) !std.json.Parsed(schema.PinsList) {
+        const c = self.channel();
+        return c.client.rest.listPinnedMessages(c.id, before, limit);
+    }
+
     pub fn endPoll(self: *Messages, message_id: []const u8) !std.json.Parsed(schema.Message) {
         const c = self.channel();
         return c.client.rest.endPoll(c.id, message_id);
@@ -174,8 +194,7 @@ pub const PermissionOverwrites = struct {
 
     pub fn edit(self: *PermissionOverwrites, overwrites: anytype) !void {
         const c = self.channel();
-        // Caminho void: antes passava pelo `set`, que parseava o Canal de
-        // resposta inteiro só para descartá-lo em seguida.
+
         return c.client.rest.editChannelFullVoid(c.id, .{ .permission_overwrites = overwrites }, null);
     }
 
@@ -189,10 +208,10 @@ pub const PermissionOverwrites = struct {
         const O = @TypeOf(options);
         const kind: schema.OverwriteType = if (@hasField(O, "kind")) blk: {
             const K = @TypeOf(options.kind);
-            break :blk if (K == schema.OverwriteType) options.kind else @enumFromInt(options.kind);
+            break :blk if (K == schema.OverwriteType) options.kind else @fromBackingInt(@intCast(options.kind));
         } else if (@hasField(O, "type")) blk: {
             const TP = @TypeOf(options.type);
-            break :blk if (TP == schema.OverwriteType) options.type else @enumFromInt(options.type);
+            break :blk if (TP == schema.OverwriteType) options.type else @fromBackingInt(@intCast(options.type));
         } else .role;
         const allow = if (@hasField(O, "allow")) client_mod.Rest.parsePermissionValue(options.allow) else 0;
         const deny = if (@hasField(O, "deny")) client_mod.Rest.parsePermissionValue(options.deny) else 0;

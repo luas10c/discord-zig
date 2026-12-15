@@ -91,10 +91,8 @@ test "message with poll schema parsing and helpers" {
     try std.testing.expectEqual(true, p.allow_multiselect);
     try std.testing.expectEqualStrings("2026-12-31T23:59:59.000Z", p.expiry.?);
 
-    // Test totalVotes helper
     try std.testing.expectEqual(@as(u64, 15), p.totalVotes());
 
-    // Test getAnswer helper
     const a1 = p.getAnswer(1).?;
     try std.testing.expectEqualStrings("Neovim", a1.poll_media.text.?);
     const a2 = p.getAnswer(2).?;

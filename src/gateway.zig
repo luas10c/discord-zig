@@ -16,6 +16,8 @@ pub const GatewayOpcodes = enum(u8) {
     InvalidSession = 9,
     Hello = 10,
     HeartbeatAck = 11,
+    RequestSoundboardSounds = 31,
+    RequestChannelInfo = 43,
     _,
 
     pub const dispatch = GatewayOpcodes.Dispatch;
@@ -29,6 +31,8 @@ pub const GatewayOpcodes = enum(u8) {
     pub const invalid_session = GatewayOpcodes.InvalidSession;
     pub const hello = GatewayOpcodes.Hello;
     pub const heartbeat_ack = GatewayOpcodes.HeartbeatAck;
+    pub const request_soundboard_sounds = GatewayOpcodes.RequestSoundboardSounds;
+    pub const request_channel_info = GatewayOpcodes.RequestChannelInfo;
 
     pub fn fromInt(value: u8) GatewayOpcodes {
         return std.enums.fromInt(GatewayOpcodes, value) orelse .Dispatch;
@@ -64,10 +68,6 @@ pub fn decode(allocator: std.mem.Allocator, text: []const u8) !std.json.Parsed(P
     return std.json.parseFromSlice(Payload, allocator, text, .{ .ignore_unknown_fields = true });
 }
 
-/// Cabeçalho do envelope (op/s/t) sem materializar `d`: com
-/// `ignore_unknown_fields`, o scanner pula a subárvore de `d` sem alocar.
-/// Usado pelo dispatcher para decidir se o evento interessa antes de pagar
-/// o parse completo do payload (o custo dominante por evento).
 pub const EnvelopeHead = struct {
     op: u8,
     s: ?i64 = null,
@@ -80,13 +80,11 @@ pub fn decodeHead(allocator: std.mem.Allocator, text: []const u8) !std.json.Pars
 
 pub fn encodeHeartbeat(allocator: std.mem.Allocator, seq: ?i64) ![]u8 {
     if (seq) |s| {
-        return std.fmt.allocPrint(allocator, "{{\"op\":1,\"d\":{d}}}", .{s});
+        return allocator.print("{{\"op\":1,\"d\":{d}}}", .{s});
     }
     return allocator.dupe(u8, "{\"op\":1,\"d\":null}");
 }
 
-/// Variante sem alocação para o caminho quente (heartbeat a cada ~45s):
-/// escreve em `out` e retorna o slice usado.
 pub fn encodeHeartbeatBuf(seq: ?i64, out: *[32]u8) []u8 {
     if (seq) |s| {
         return std.fmt.bufPrint(out, "{{\"op\":1,\"d\":{d}}}", .{s}) catch out[0..0];
@@ -217,6 +215,20 @@ pub fn encodeRequestGuildMembers(allocator: std.mem.Allocator, guild_id: []const
     return out.toOwnedSlice();
 }
 
+pub fn encodeRequestSoundboardSounds(allocator: std.mem.Allocator, guild_ids: []const []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .op = @backingInt(GatewayOpcodes.RequestSoundboardSounds),
+        .d = .{ .guild_ids = guild_ids },
+    }, .{});
+}
+
+pub fn encodeRequestChannelInfo(allocator: std.mem.Allocator, guild_id: []const u8, fields: []const []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .op = @backingInt(GatewayOpcodes.RequestChannelInfo),
+        .d = .{ .guild_id = guild_id, .fields = fields },
+    }, .{});
+}
+
 pub fn encodeVoiceStateUpdate(
     allocator: std.mem.Allocator,
     guild_id: []const u8,
@@ -294,10 +306,21 @@ pub fn parseGatewayUrl(url: []const u8) ?GatewayTarget {
     const slash = std.mem.indexOfScalar(u8, rest, '/');
     const authority = if (slash) |i| rest[0..i] else rest;
     const path = if (slash) |i| rest[i..] else "/";
+    if (authority.len == 0) return null;
+    if (std.mem.indexOfAny(u8, path, " \r\n#") != null) return null;
+    const host: []const u8 = if (std.mem.indexOfScalar(u8, authority, ':')) |ci| authority[0..ci] else authority;
+    if (host.len == 0) return null;
+    if (!tls and !isLoopbackHost(host)) return null;
     if (std.mem.indexOfScalar(u8, authority, ':')) |ci| {
         if (ci == 0) return null;
         const port = std.fmt.parseInt(u16, authority[ci + 1 ..], 10) catch return null;
         return .{ .host = authority[0..ci], .port = port, .path = path, .tls = tls };
     }
     return .{ .host = authority, .port = if (tls) 443 else 80, .path = path, .tls = tls };
+}
+
+fn isLoopbackHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "localhost") or
+        std.mem.eql(u8, host, "::1") or
+        std.mem.startsWith(u8, host, "127.");
 }

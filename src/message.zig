@@ -56,7 +56,7 @@ pub fn of(comptime flags: anytype) u32 {
 
 fn toBits(comptime f: anytype) u32 {
     const FT = @TypeOf(f);
-    if (FT == Bits) return @intFromEnum(f);
+    if (FT == Bits) return @backingInt(f);
     if (FT == u32 or FT == comptime_int) return f;
     @compileError("use message.MessageFlags.* or message.Bits.* instead of a bare flag literal");
 }

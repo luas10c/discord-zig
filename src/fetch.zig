@@ -29,16 +29,25 @@ pub const MultipartBody = struct {
     }
 };
 
-var multipart_seq = std.atomic.Value(u64).init(0);
+pub const max_response_body_bytes: usize = 16 * 1024 * 1024;
 
-pub fn multipart(allocator: std.mem.Allocator, payload_json: []const u8, files: []const MultipartFile) !MultipartBody {
-    var boundary_buf: [48]u8 = undefined;
-    const boundary = try std.fmt.bufPrint(&boundary_buf, "----discord-zig-{x}", .{multipart_seq.fetchAdd(1, .monotonic)});
+pub fn multipart(io: std.Io, allocator: std.mem.Allocator, payload_json: []const u8, files: []const MultipartFile) !MultipartBody {
+    for (files) |f| {
+        if (std.mem.indexOfAny(u8, f.name, "\r\n\"") != null or
+            std.mem.indexOfAny(u8, f.filename, "\r\n\"") != null or
+            std.mem.indexOfAny(u8, f.content_type, "\r\n") != null)
+        {
+            return error.InvalidMultipartHeader;
+        }
+    }
+    var boundary_buf: [64]u8 = undefined;
+    var boundary_raw: [16]u8 = undefined;
+    io.random(&boundary_raw);
+    const boundary = try std.fmt.bufPrint(&boundary_buf, "----discord-zig-{x}", .{boundary_raw});
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    // Pré-calcula o tamanho exato do corpo: 1 alocação, sem o custo de
-    // crescimento por realloc (que copiaria anexos inteiros de novo).
+
     const payload_part_fmt = "--{s}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n";
     const file_part_fmt = "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"; filename=\"{s}\"\r\nContent-Type: {s}\r\n\r\n";
     const tail_fmt = "--{s}--\r\n";
@@ -60,7 +69,7 @@ pub fn multipart(allocator: std.mem.Allocator, payload_json: []const u8, files: 
     }
     try w.print("--{s}--\r\n", .{boundary});
 
-    const content_type = try std.fmt.allocPrint(allocator, "multipart/form-data; boundary={s}", .{boundary});
+    const content_type = try allocator.print("multipart/form-data; boundary={s}", .{boundary});
     errdefer allocator.free(content_type);
     return .{ .body = try out.toOwnedSlice(), .content_type = content_type };
 }
@@ -68,7 +77,7 @@ pub fn multipart(allocator: std.mem.Allocator, payload_json: []const u8, files: 
 const builtin = @import("builtin");
 
 pub fn isConnectionDead(conn: *std.http.Client.Connection) bool {
-    if (builtin.os.tag == .windows) return false;
+    if (builtin.target.os.tag == .windows) return false;
     const fd = conn.stream_reader.stream.socket.handle;
     var pfd = [_]std.posix.pollfd{.{
         .fd = fd,
@@ -115,7 +124,7 @@ pub fn pruneAllConnections(pool: *std.http.Client.ConnectionPool, io: std.Io) vo
 }
 
 fn configureSocket(fd: std.posix.fd_t) void {
-    if (builtin.os.tag == .windows) return;
+    if (builtin.target.os.tag == .windows) return;
     const TCP_NODELAY: u32 = 1;
     _ = std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, TCP_NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
     _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, &std.mem.toBytes(@as(c_int, 1))) catch {};
@@ -132,6 +141,11 @@ pub fn fetch(
     extra_headers: []const std.http.Header,
     json_body: ?[]const u8,
 ) !Response {
+    for (extra_headers) |h| {
+        if (h.name.len == 0 or std.mem.indexOfAny(u8, h.name, ":\r\n") != null or std.mem.indexOfAny(u8, h.value, "\r\n") != null) {
+            return error.InvalidHeaderValue;
+        }
+    }
     const uri = try std.Uri.parse(url);
     pruneDeadConnections(&http.connection_pool, http.io);
     var req = try http.request(method, uri, .{
@@ -157,19 +171,30 @@ pub fn fetch(
     var head = try req.receiveHead(&redirect_buffer);
     if (head.head.content_encoding != .identity) return error.UnexpectedContentEncoding;
     const head_copy = try allocator.dupe(u8, head.head.bytes);
+    errdefer allocator.free(head_copy);
 
     var body: []u8 = undefined;
     if (head.head.status != .no_content and head.head.status != .not_modified and method != .HEAD) {
+        if (head.head.content_length) |cl| {
+            if (cl > max_response_body_bytes) return error.ResponseTooLarge;
+        }
         var transfer_buffer: [8192]u8 = undefined;
         var reader = head.reader(&transfer_buffer);
         var out: std.Io.Writer.Allocating = .init(allocator);
         errdefer out.deinit();
-        // Reserva o Content-Length conhecido: sem isso o writer cresce por
-        // realloc e copia a resposta ~2x a mais na memória.
         if (head.head.content_length) |cl| {
-            out.ensureTotalCapacity(std.math.cast(usize, cl) orelse 0) catch {};
+            out.ensureTotalCapacity(@min(std.math.cast(usize, cl) orelse 0, max_response_body_bytes)) catch {};
         }
-        _ = try reader.streamRemaining(&out.writer);
+        var total: usize = 0;
+        while (true) {
+            const n = reader.stream(&out.writer, .limited(64 * 1024)) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (n == 0) break;
+            total += n;
+            if (total > max_response_body_bytes) return error.ResponseTooLarge;
+        }
         body = try out.toOwnedSlice();
     } else {
         req.reader.state = .ready;
@@ -178,7 +203,7 @@ pub fn fetch(
 
     return .{
         .status = head.head.status,
-        .status_code = @intFromEnum(head.head.status),
+        .status_code = @backingInt(head.head.status),
         .head_bytes = head_copy,
         .body = body,
     };

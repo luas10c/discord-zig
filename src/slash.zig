@@ -228,7 +228,7 @@ pub const Command = struct {
         return .{
             .name = self.name,
             .description = self.description,
-            .type = @intFromEnum(self.kind),
+            .type = @backingInt(self.kind),
             .options = self.options.items,
             .default_member_permissions = self.default_member_permissions,
             .nsfw = self.nsfw,
@@ -248,7 +248,7 @@ pub const Command = struct {
             } else {
                 seen_optional = true;
             }
-            const kind: OptionType = @enumFromInt(o.type);
+            const kind: OptionType = @fromBackingInt(@intCast(o.type));
             switch (kind) {
                 .sub_command, .sub_command_group => {
                     if (o.required) return error.SubcommandRequired;
@@ -258,7 +258,7 @@ pub const Command = struct {
                         return error.BadNesting;
                     }
                     for (o.options) |sub| {
-                        const sk: OptionType = @enumFromInt(sub.type);
+                        const sk: OptionType = @fromBackingInt(@intCast(sub.type));
                         if (kind == .sub_command_group) {
                             if (sk != .sub_command) return error.BadNesting;
                         } else if (sk == .sub_command or sk == .sub_command_group) {
@@ -296,11 +296,11 @@ pub const Command = struct {
         const subs = try aa.alloc(schema.CommandOption, opt.options.len);
         for (opt.options, 0..) |s, i| subs[i] = try self.dupeOption(s);
         const channel_types = try aa.alloc(i64, opt.channel_types.len);
-        for (opt.channel_types, 0..) |ct, i| channel_types[i] = @intFromEnum(ct);
+        for (opt.channel_types, 0..) |ct, i| channel_types[i] = @backingInt(ct);
         return .{
             .name = try aa.dupe(u8, opt.name),
             .description = try aa.dupe(u8, opt.description),
-            .type = @intFromEnum(opt.kind),
+            .type = @backingInt(opt.kind),
             .required = opt.required,
             .choices = choices,
             .options = subs,
@@ -378,7 +378,7 @@ fn fileParts(allocator: std.mem.Allocator, files: []const attachment_mod.Attachm
     };
     errdefer out.deinit();
     for (files, 0..) |f, i| {
-        const name = try std.fmt.allocPrint(allocator, "files[{d}]", .{i});
+        const name = try allocator.print("files[{d}]", .{i});
         try out.names.append(allocator, name);
         try out.parts.append(allocator, f.toMultipart(name));
     }
@@ -468,8 +468,6 @@ pub fn deferReply(allocator: std.mem.Allocator, flags: anytype) ![]u8 {
 
 fn deferReplyBody(allocator: std.mem.Allocator, bits: u32) ![]u8 {
     if (bits == 0) {
-        // Corpo constante: dupe direto em vez de rodar o stringifier de
-        // reflexão por defer (um dos callbacks mais frequentes).
         return allocator.dupe(u8, "{\"type\":5}");
     }
     return std.json.Stringify.valueAlloc(allocator, .{
@@ -563,7 +561,7 @@ pub const ContextMenuCommandBuilder = struct {
         return .{
             .name = self.name,
             .description = "",
-            .type = @intFromEnum(self.kind),
+            .type = @backingInt(self.kind),
             .options = &.{},
             .default_member_permissions = self.default_member_permissions,
             .nsfw = self.nsfw,
@@ -595,16 +593,16 @@ pub const ApplicationCommands = struct {
     pub fn create(self: ApplicationCommands, command: anytype) !std.json.Parsed(schema.ApplicationCommand) {
         const T = @TypeOf(command);
         if (T == []const u8) {
-            const res = try self.rest.request(.POST, try std.fmt.allocPrint(self.rest.allocator, "/applications/{s}/commands", .{self.application_id}), command);
-            defer self.rest.allocator.free(res.body);
+            const res = try self.rest.request(.POST, try self.rest.allocator.print("/applications/{s}/commands", .{self.application_id}), command);
+            defer res.deinit(self.rest.allocator);
             return client_mod.parseBody(schema.ApplicationCommand, self.rest.allocator, res.status_code, res.body);
         }
         const json = try std.json.Stringify.valueAlloc(self.rest.allocator, command, .{ .emit_null_optional_fields = false });
         defer self.rest.allocator.free(json);
-        const path = try std.fmt.allocPrint(self.rest.allocator, "/applications/{s}/commands", .{self.application_id});
+        const path = try self.rest.allocator.print("/applications/{s}/commands", .{self.application_id});
         defer self.rest.allocator.free(path);
         const res = try self.rest.request(.POST, path, json);
-        defer self.rest.allocator.free(res.body);
+        defer res.deinit(self.rest.allocator);
         return client_mod.parseBody(schema.ApplicationCommand, self.rest.allocator, res.status_code, res.body);
     }
 
@@ -635,6 +633,42 @@ pub const ApplicationCommands = struct {
     pub fn setCommandPermissions(self: ApplicationCommands, guild_id: []const u8, command_id: []const u8, permissions: []const schema.CommandPermissionEntry) !std.json.Parsed(schema.CommandPermissions) {
         return self.rest.setCommandPermissions(self.application_id, guild_id, command_id, permissions);
     }
+
+    pub fn setGuild(self: ApplicationCommands, guild_id: []const u8, commands: anytype) !std.json.Parsed([]schema.ApplicationCommand) {
+        const T = @TypeOf(commands);
+        if (T == []const u8) {
+            return self.rest.registerGuildCommands(self.application_id, guild_id, commands);
+        }
+        const json = try std.json.Stringify.valueAlloc(self.rest.allocator, commands, .{ .emit_null_optional_fields = false });
+        defer self.rest.allocator.free(json);
+        return self.rest.registerGuildCommands(self.application_id, guild_id, json);
+    }
+
+    pub fn createGuild(self: ApplicationCommands, guild_id: []const u8, command: anytype) !std.json.Parsed(schema.ApplicationCommand) {
+        const T = @TypeOf(command);
+        if (T == []const u8) {
+            return self.rest.createGuildApplicationCommand(self.application_id, guild_id, command);
+        }
+        const json = try std.json.Stringify.valueAlloc(self.rest.allocator, command, .{ .emit_null_optional_fields = false });
+        defer self.rest.allocator.free(json);
+        return self.rest.createGuildApplicationCommand(self.application_id, guild_id, json);
+    }
+
+    pub fn fetchAllGuild(self: ApplicationCommands, guild_id: []const u8) !std.json.Parsed([]schema.ApplicationCommand) {
+        return self.rest.listGuildApplicationCommands(self.application_id, guild_id);
+    }
+
+    pub fn fetchGuild(self: ApplicationCommands, guild_id: []const u8, command_id: []const u8) !std.json.Parsed(schema.ApplicationCommand) {
+        return self.rest.getGuildApplicationCommand(self.application_id, guild_id, command_id);
+    }
+
+    pub fn editGuild(self: ApplicationCommands, guild_id: []const u8, command_id: []const u8, body: []const u8) !std.json.Parsed(schema.ApplicationCommand) {
+        return self.rest.editGuildApplicationCommand(self.application_id, guild_id, command_id, body);
+    }
+
+    pub fn deleteGuild(self: ApplicationCommands, guild_id: []const u8, command_id: []const u8) !void {
+        return self.rest.deleteGuildApplicationCommand(self.application_id, guild_id, command_id);
+    }
 };
 
 pub const Interaction = struct {
@@ -657,8 +691,6 @@ pub const Interaction = struct {
     }
 
     pub fn reply(self: Interaction, options: anytype) !void {
-        // options.* é só lido durante a construção síncrona do corpo:
-        // sem dupes temporários.
         const embeds = optionsEmbeds(options);
         const components = optionsComponents(options);
         const attachments = optionsAttachments(options);

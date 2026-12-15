@@ -63,3 +63,13 @@ test "setInterval only changes interval" {
     try std.testing.expectEqual(@as(u64, 45000), hb.interval_ms);
     try std.testing.expectEqual(@as(i64, 500), hb.next_ms);
 }
+
+test "interval is clamped to sane range" {
+    var hb = heartbeat.Monitor.init(0, 0);
+    try std.testing.expectEqual(heartbeat.min_interval_ms, hb.interval_ms);
+    hb.setInterval(std.math.maxInt(u64));
+    try std.testing.expectEqual(heartbeat.max_interval_ms, hb.interval_ms);
+    const huge = heartbeat.Monitor.init(std.math.maxInt(u64), 0);
+    try std.testing.expectEqual(heartbeat.max_interval_ms, huge.interval_ms);
+    try std.testing.expectEqual(@as(u64, 22500), heartbeat.firstHeartbeatDelayMs(45000, std.math.nan(f64)));
+}

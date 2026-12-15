@@ -27,14 +27,16 @@ test "full chain build" {
 test "title too long" {
     var b = embed_mod.Builder.init(std.testing.allocator);
     defer b.deinit();
-    try b.setTitle("a" ** 257);
+    const title: [257]u8 = @splat('a');
+    try b.setTitle(&title);
     try std.testing.expectError(error.TitleTooLong, b.build());
 }
 
 test "description too long" {
     var b = embed_mod.Builder.init(std.testing.allocator);
     defer b.deinit();
-    try b.setDescription("a" ** 4097);
+    const description: [4097]u8 = @splat('a');
+    try b.setDescription(&description);
     try std.testing.expectError(error.DescriptionTooLong, b.build());
 }
 
@@ -49,32 +51,37 @@ test "too many fields" {
 test "field limits" {
     var b = embed_mod.Builder.init(std.testing.allocator);
     defer b.deinit();
-    try b.addField("a" ** 257, "v", false);
+    const name: [257]u8 = @splat('a');
+    try b.addField(&name, "v", false);
     try std.testing.expectError(error.FieldNameTooLong, b.build());
 
     var c = embed_mod.Builder.init(std.testing.allocator);
     defer c.deinit();
-    try c.addField("n", "a" ** 1025, false);
+    const value: [1025]u8 = @splat('a');
+    try c.addField("n", &value, false);
     try std.testing.expectError(error.FieldValueTooLong, c.build());
 }
 
 test "footer and author limits" {
     var b = embed_mod.Builder.init(std.testing.allocator);
     defer b.deinit();
-    try b.setFooter("a" ** 2049, null);
+    const footer: [2049]u8 = @splat('a');
+    try b.setFooter(&footer, null);
     try std.testing.expectError(error.FooterTooLong, b.build());
 
     var c = embed_mod.Builder.init(std.testing.allocator);
     defer c.deinit();
-    try c.setAuthor("a" ** 257, null, null);
+    const author: [257]u8 = @splat('a');
+    try c.setAuthor(&author, null, null);
     try std.testing.expectError(error.AuthorNameTooLong, c.build());
 }
 
 test "total over 6000" {
     var b = embed_mod.Builder.init(std.testing.allocator);
     defer b.deinit();
+    const value: [1024]u8 = @splat('a');
     var i: usize = 0;
-    while (i < 6) : (i += 1) try b.addField("n", "a" ** 1024, false);
+    while (i < 6) : (i += 1) try b.addField("n", &value, false);
     try std.testing.expectError(error.EmbedTooLarge, b.build());
 }
 
@@ -82,7 +89,7 @@ test "setFields replaces" {
     var b = embed_mod.Builder.init(std.testing.allocator);
     defer b.deinit();
     try b.addField("old", "x", false);
-    try b.setFields(&.{.{ .name = "a", .value = "1" }, .{ .name = "b", .value = "2", .@"inline" = true }});
+    try b.setFields(&.{ .{ .name = "a", .value = "1" }, .{ .name = "b", .value = "2", .@"inline" = true } });
     const e = try b.build();
     try std.testing.expectEqual(@as(usize, 2), e.fields.len);
     try std.testing.expectEqualStrings("a", e.fields[0].name);
@@ -112,7 +119,7 @@ test "json shape" {
 }
 
 test "no leaks on build and deinit" {
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     const allocator = gpa.allocator();
     {
         var b = embed_mod.Builder.init(allocator);
@@ -121,5 +128,5 @@ test "no leaks on build and deinit" {
         _ = try b.build();
         b.deinit();
     }
-    try std.testing.expect(gpa.deinit() == .ok);
+    try std.testing.expectEqual(@as(usize, 0), gpa.deinit());
 }

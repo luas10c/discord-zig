@@ -38,6 +38,9 @@ pub const BuildError = error{
     UnexpectedSkuId,
     UrlTooLong,
     RequiredZeroMinValues,
+    TooFewOptions,
+    TooManyFileTypes,
+    MinGreaterThanMax,
 } || std.mem.Allocator.Error;
 
 pub const OptionInput = struct {
@@ -85,6 +88,16 @@ fn dupeComponent(allocator: std.mem.Allocator, c: schema.Component) !schema.Comp
         out.options = opts;
     }
     if (c.channel_types.len > 0) out.channel_types = try allocator.dupe(i64, c.channel_types);
+    if (c.file_types.len > 0) {
+        const fts = try allocator.alloc([]const u8, c.file_types.len);
+        for (c.file_types, 0..) |ft, i| fts[i] = try allocator.dupe(u8, ft);
+        out.file_types = fts;
+    }
+    if (c.values.len > 0) {
+        const vals = try allocator.alloc([]const u8, c.values.len);
+        for (c.values, 0..) |v, i| vals[i] = try allocator.dupe(u8, v);
+        out.values = vals;
+    }
     if (c.default_values.len > 0) {
         const dvs = try allocator.alloc(schema.SelectDefaultValue, c.default_values.len);
         for (c.default_values, 0..) |dv, i| {
@@ -147,7 +160,7 @@ pub const ActionRowBuilder = struct {
         var selects: usize = 0;
         var inputs: usize = 0;
         for (kids) |k| {
-            const t: schema.ComponentType = @enumFromInt(k.type);
+            const t: schema.ComponentType = @fromBackingInt(@intCast(k.type));
             switch (t) {
                 .button, .string_select, .user_select, .role_select, .mentionable_select, .channel_select, .text_input => {},
                 else => return error.MixedRowChildren,
@@ -162,7 +175,7 @@ pub const ActionRowBuilder = struct {
         if (selects > 0 and (selects > 1 or kids.len > 1)) return error.MixedRowChildren;
         if (inputs > 0 and (inputs > 1 or kids.len > 1)) return error.MixedRowChildren;
         if (selects > 0 and inputs > 0) return error.MixedRowChildren;
-        return .{ .type = @intFromEnum(schema.ComponentType.action_row), .components = kids };
+        return .{ .type = @backingInt(schema.ComponentType.action_row), .components = kids };
     }
 };
 
@@ -228,8 +241,8 @@ pub const ButtonBuilder = struct {
             const sku = self.sku_id orelse return error.MissingSkuId;
             if (self.custom_id != null or self.url != null or self.label != null or self.emoji_name != null) return error.UnexpectedSkuId;
             return .{
-                .type = @intFromEnum(schema.ComponentType.button),
-                .style = @intFromEnum(self.style),
+                .type = @backingInt(schema.ComponentType.button),
+                .style = @backingInt(self.style),
                 .sku_id = sku,
                 .disabled = self.disabled,
             };
@@ -240,8 +253,8 @@ pub const ButtonBuilder = struct {
             _ = url;
             if (self.custom_id != null) return error.UnexpectedUrl;
             return .{
-                .type = @intFromEnum(schema.ComponentType.button),
-                .style = @intFromEnum(self.style),
+                .type = @backingInt(schema.ComponentType.button),
+                .style = @backingInt(self.style),
                 .label = self.label,
                 .url = self.url,
                 .disabled = self.disabled,
@@ -252,8 +265,8 @@ pub const ButtonBuilder = struct {
         if (custom_id.len == 0 or custom_id.len > max_custom_id_len) return error.CustomIdTooLong;
         if (self.url != null) return error.UnexpectedUrl;
         return .{
-            .type = @intFromEnum(schema.ComponentType.button),
-            .style = @intFromEnum(self.style),
+            .type = @backingInt(schema.ComponentType.button),
+            .style = @backingInt(self.style),
             .label = self.label,
             .custom_id = custom_id,
             .disabled = self.disabled,
@@ -342,7 +355,7 @@ pub const StringSelectBuilder = struct {
             req = false;
         }
         return .{
-            .type = @intFromEnum(schema.ComponentType.string_select),
+            .type = @backingInt(schema.ComponentType.string_select),
             .custom_id = custom_id,
             .placeholder = self.placeholder,
             .min_values = self.min_values,
@@ -402,7 +415,7 @@ pub const EntitySelectBuilder = struct {
     }
 
     pub fn addChannelType(self: *EntitySelectBuilder, channel_type: schema.ChannelType) !void {
-        try self.channel_types.append(self.arena.allocator(), @intFromEnum(channel_type));
+        try self.channel_types.append(self.arena.allocator(), @backingInt(channel_type));
     }
 
     pub fn setChannelTypes(self: *EntitySelectBuilder, types: []const schema.ChannelType) !void {
@@ -437,7 +450,7 @@ pub const EntitySelectBuilder = struct {
             req = false;
         }
         return .{
-            .type = @intFromEnum(self.kind),
+            .type = @backingInt(self.kind),
             .custom_id = custom_id,
             .placeholder = self.placeholder,
             .min_values = self.min_values,
@@ -516,9 +529,9 @@ pub const TextInputBuilder = struct {
             if (p.len > max_text_placeholder_len) return error.PlaceholderTooLong;
         }
         return .{
-            .type = @intFromEnum(schema.ComponentType.text_input),
+            .type = @backingInt(schema.ComponentType.text_input),
             .custom_id = custom_id,
-            .style = @intFromEnum(self.style),
+            .style = @backingInt(self.style),
             .label = self.label,
             .min_length = self.min_length,
             .max_length = self.max_length,
@@ -564,11 +577,11 @@ pub const ModalBuilder = struct {
         if (title.len == 0 or title.len > max_modal_title_len) return error.TitleTooLong;
         if (self.rows.items.len == 0 or self.rows.items.len > max_modal_rows) return error.TooManyRows;
         for (self.rows.items) |row| {
-            const t: schema.ComponentType = @enumFromInt(row.type);
+            const t: schema.ComponentType = @fromBackingInt(@intCast(row.type));
             if (t == .label) continue;
             if (t != .action_row) return error.ModalRowMustBeTextInput;
             if (row.components.len != 1) return error.ModalRowMustBeTextInput;
-            const inner: schema.ComponentType = @enumFromInt(row.components[0].type);
+            const inner: schema.ComponentType = @fromBackingInt(@intCast(row.components[0].type));
             if (inner != .text_input) return error.ModalRowMustBeTextInput;
         }
         return .{ .title = title, .custom_id = custom_id, .components = self.rows.items };
@@ -600,7 +613,7 @@ pub const TextDisplayBuilder = struct {
     pub fn build(self: *TextDisplayBuilder) BuildError!schema.Component {
         const content = self.content orelse return error.MissingLabel;
         if (content.len == 0 or content.len > max_text_display_len) return error.LabelTooLong;
-        return .{ .type = @intFromEnum(schema.ComponentType.text_display), .content = content };
+        return .{ .type = @backingInt(schema.ComponentType.text_display), .content = content };
     }
 };
 
@@ -633,7 +646,7 @@ pub const ThumbnailBuilder = struct {
 
     pub fn build(self: *ThumbnailBuilder) BuildError!schema.Component {
         return .{
-            .type = @intFromEnum(schema.ComponentType.thumbnail),
+            .type = @backingInt(schema.ComponentType.thumbnail),
             .media_url = self.media_url orelse return error.MissingUrl,
             .description = self.description,
             .spoiler = self.spoiler,
@@ -672,7 +685,7 @@ pub const MediaGalleryBuilder = struct {
 
     pub fn build(self: *MediaGalleryBuilder) BuildError!schema.Component {
         if (self.items.items.len == 0 or self.items.items.len > max_gallery_items) return error.TooManyChildren;
-        return .{ .type = @intFromEnum(schema.ComponentType.media_gallery), .items = self.items.items };
+        return .{ .type = @backingInt(schema.ComponentType.media_gallery), .items = self.items.items };
     }
 };
 
@@ -705,7 +718,7 @@ pub const FileBuilder = struct {
 
     pub fn build(self: *FileBuilder) BuildError!schema.Component {
         return .{
-            .type = @intFromEnum(schema.ComponentType.file),
+            .type = @backingInt(schema.ComponentType.file),
             .file_url = self.file_url orelse return error.MissingUrl,
             .file_name = self.name,
             .spoiler = self.spoiler,
@@ -733,7 +746,7 @@ pub const SeparatorBuilder = struct {
         if (self.spacing) |s| {
             if (s != 1 and s != 2) return error.InvalidSpacing;
         }
-        return .{ .type = @intFromEnum(schema.ComponentType.separator), .divider = self.divider, .spacing = self.spacing };
+        return .{ .type = @backingInt(schema.ComponentType.separator), .divider = self.divider, .spacing = self.spacing };
     }
 };
 
@@ -757,20 +770,17 @@ pub const SectionBuilder = struct {
     }
 
     pub fn setAccessory(self: *SectionBuilder, accessory: schema.Component) !void {
-        // Duplica direto no campo: antes alocava um nó na arena e o
-        // abandonava na hora (`build` recria o ponteiro de qualquer forma)
-        // — 1 alloc + 1 cópia de struct de ~300 bytes desperdiçados.
         self.accessory = try dupeComponent(self.arena.allocator(), accessory);
     }
 
     pub fn build(self: *SectionBuilder) BuildError!schema.Component {
         if (self.texts.items.len == 0 or self.texts.items.len > max_section_texts) return error.TooManyChildren;
         for (self.texts.items) |t| {
-            const kind: schema.ComponentType = @enumFromInt(t.type);
+            const kind: schema.ComponentType = @fromBackingInt(@intCast(t.type));
             if (kind != .text_display) return error.MixedRowChildren;
         }
         const accessory = self.accessory orelse return error.MissingAccessory;
-        const kind: schema.ComponentType = @enumFromInt(accessory.type);
+        const kind: schema.ComponentType = @fromBackingInt(@intCast(accessory.type));
         switch (kind) {
             .button, .thumbnail => {},
             else => return error.MixedRowChildren,
@@ -778,7 +788,7 @@ pub const SectionBuilder = struct {
         const owned = try self.arena.allocator().create(schema.Component);
         owned.* = accessory;
         return .{
-            .type = @intFromEnum(schema.ComponentType.section),
+            .type = @backingInt(schema.ComponentType.section),
             .components = self.texts.items,
             .accessory = owned,
         };
@@ -816,14 +826,14 @@ pub const ContainerBuilder = struct {
     pub fn build(self: *ContainerBuilder) BuildError!schema.Component {
         if (self.children.items.len == 0) return error.TooManyChildren;
         for (self.children.items) |c| {
-            const kind: schema.ComponentType = @enumFromInt(c.type);
+            const kind: schema.ComponentType = @fromBackingInt(@intCast(c.type));
             switch (kind) {
                 .action_row, .text_display, .section, .media_gallery, .separator, .file => {},
                 else => return error.MixedRowChildren,
             }
         }
         return .{
-            .type = @intFromEnum(schema.ComponentType.container),
+            .type = @backingInt(schema.ComponentType.container),
             .accent_color = self.accent_color,
             .spoiler = self.spoiler,
             .components = self.children.items,
@@ -855,8 +865,6 @@ pub const LabelBuilder = struct {
     }
 
     pub fn setChild(self: *LabelBuilder, child: schema.Component) !void {
-        // Duplica direto no campo: antes alocava um nó na arena e o
-        // abandonava na hora (`build` recria o ponteiro de qualquer forma).
         self.child = try dupeComponent(self.arena.allocator(), child);
     }
 
@@ -864,9 +872,9 @@ pub const LabelBuilder = struct {
         const label = self.label orelse return error.MissingLabel;
         if (label.len == 0) return error.MissingLabel;
         const child = self.child orelse return error.MissingChild;
-        const kind: schema.ComponentType = @enumFromInt(child.type);
+        const kind: schema.ComponentType = @fromBackingInt(@intCast(child.type));
         switch (kind) {
-            .text_input, .string_select, .user_select, .role_select, .mentionable_select, .channel_select, .text_display => {},
+            .text_input, .string_select, .user_select, .role_select, .mentionable_select, .channel_select, .text_display, .file_upload, .radio_group, .checkbox_group, .checkbox => {},
             else => return error.MixedRowChildren,
         }
         const owned = try self.arena.allocator().create(schema.Component);
@@ -875,10 +883,256 @@ pub const LabelBuilder = struct {
             owned.label = null;
         }
         return .{
-            .type = @intFromEnum(schema.ComponentType.label),
+            .type = @backingInt(schema.ComponentType.label),
             .label = label,
             .description = self.description,
             .component = owned,
+        };
+    }
+};
+
+pub const max_group_options = 10;
+pub const max_file_types = 10;
+pub const max_upload_values = 10;
+
+pub const FileUploadBuilder = struct {
+    arena: std.heap.ArenaAllocator,
+    custom_id: ?[]const u8 = null,
+    min_values: ?u32 = null,
+    max_values: ?u32 = null,
+    required: ?bool = null,
+    file_types: std.ArrayListUnmanaged([]const u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) FileUploadBuilder {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+    }
+
+    pub fn deinit(self: *FileUploadBuilder) void {
+        self.file_types.deinit(self.arena.allocator());
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    fn dupe(self: *FileUploadBuilder, text: []const u8) ![]const u8 {
+        return self.arena.allocator().dupe(u8, text);
+    }
+
+    pub fn setCustomId(self: *FileUploadBuilder, custom_id: []const u8) !void {
+        self.custom_id = try self.dupe(custom_id);
+    }
+
+    pub fn setMinValues(self: *FileUploadBuilder, n: u32) void {
+        self.min_values = n;
+    }
+
+    pub fn setMaxValues(self: *FileUploadBuilder, n: u32) void {
+        self.max_values = n;
+    }
+
+    pub fn setRequired(self: *FileUploadBuilder, required: bool) void {
+        self.required = required;
+    }
+
+    pub fn addFileType(self: *FileUploadBuilder, file_type: []const u8) !void {
+        try self.file_types.append(self.arena.allocator(), try self.dupe(file_type));
+    }
+
+    pub fn build(self: *FileUploadBuilder) BuildError!schema.Component {
+        const custom_id = self.custom_id orelse return error.MissingCustomId;
+        if (custom_id.len == 0 or custom_id.len > max_custom_id_len) return error.CustomIdTooLong;
+        if (self.min_values) |n| {
+            if (n > max_upload_values) return error.TooManyOptions;
+        }
+        if (self.max_values) |n| {
+            if (n > max_upload_values) return error.TooManyOptions;
+        }
+        if (self.min_values) |mn| {
+            if (self.max_values) |mx| {
+                if (mn > mx) return error.MinGreaterThanMax;
+            }
+        }
+        if (self.file_types.items.len > max_file_types) return error.TooManyFileTypes;
+        if (self.required != null and self.required.? and self.min_values != null and self.min_values.? == 0) {
+            return error.RequiredZeroMinValues;
+        }
+        return .{
+            .type = @backingInt(schema.ComponentType.file_upload),
+            .custom_id = custom_id,
+            .min_values = self.min_values,
+            .max_values = self.max_values,
+            .required = self.required,
+            .file_types = self.file_types.items,
+        };
+    }
+};
+
+fn validateGroupOptions(options: []const schema.SelectOption, min_count: usize) BuildError!void {
+    if (options.len < min_count) return error.TooFewOptions;
+    if (options.len > max_group_options) return error.TooManyOptions;
+    for (options) |o| {
+        if (o.label.len == 0 or o.label.len > max_option_label_len) return error.OptionLabelTooLong;
+        if (o.value.len == 0 or o.value.len > max_option_value_len) return error.OptionValueTooLong;
+        if (o.description) |d| {
+            if (d.len > max_option_description_len) return error.OptionDescriptionTooLong;
+        }
+    }
+}
+
+pub const RadioGroupBuilder = struct {
+    arena: std.heap.ArenaAllocator,
+    custom_id: ?[]const u8 = null,
+    required: ?bool = null,
+    options: std.ArrayListUnmanaged(schema.SelectOption) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) RadioGroupBuilder {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+    }
+
+    pub fn deinit(self: *RadioGroupBuilder) void {
+        self.options.deinit(self.arena.allocator());
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    fn dupe(self: *RadioGroupBuilder, text: []const u8) ![]const u8 {
+        return self.arena.allocator().dupe(u8, text);
+    }
+
+    pub fn setCustomId(self: *RadioGroupBuilder, custom_id: []const u8) !void {
+        self.custom_id = try self.dupe(custom_id);
+    }
+
+    pub fn setRequired(self: *RadioGroupBuilder, required: bool) void {
+        self.required = required;
+    }
+
+    pub fn addOption(self: *RadioGroupBuilder, opt: OptionInput) !void {
+        try self.options.append(self.arena.allocator(), .{
+            .label = try self.dupe(opt.label),
+            .value = try self.dupe(opt.value),
+            .description = if (opt.description) |d| try self.dupe(d) else null,
+            .default = opt.default,
+        });
+    }
+
+    pub fn build(self: *RadioGroupBuilder) BuildError!schema.Component {
+        const custom_id = self.custom_id orelse return error.MissingCustomId;
+        if (custom_id.len == 0 or custom_id.len > max_custom_id_len) return error.CustomIdTooLong;
+        try validateGroupOptions(self.options.items, 2);
+        return .{
+            .type = @backingInt(schema.ComponentType.radio_group),
+            .custom_id = custom_id,
+            .required = self.required,
+            .options = self.options.items,
+        };
+    }
+};
+
+pub const CheckboxGroupBuilder = struct {
+    arena: std.heap.ArenaAllocator,
+    custom_id: ?[]const u8 = null,
+    required: ?bool = null,
+    min_values: ?u32 = null,
+    max_values: ?u32 = null,
+    options: std.ArrayListUnmanaged(schema.SelectOption) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) CheckboxGroupBuilder {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+    }
+
+    pub fn deinit(self: *CheckboxGroupBuilder) void {
+        self.options.deinit(self.arena.allocator());
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    fn dupe(self: *CheckboxGroupBuilder, text: []const u8) ![]const u8 {
+        return self.arena.allocator().dupe(u8, text);
+    }
+
+    pub fn setCustomId(self: *CheckboxGroupBuilder, custom_id: []const u8) !void {
+        self.custom_id = try self.dupe(custom_id);
+    }
+
+    pub fn setRequired(self: *CheckboxGroupBuilder, required: bool) void {
+        self.required = required;
+    }
+
+    pub fn setMinValues(self: *CheckboxGroupBuilder, n: u32) void {
+        self.min_values = n;
+    }
+
+    pub fn setMaxValues(self: *CheckboxGroupBuilder, n: u32) void {
+        self.max_values = n;
+    }
+
+    pub fn addOption(self: *CheckboxGroupBuilder, opt: OptionInput) !void {
+        try self.options.append(self.arena.allocator(), .{
+            .label = try self.dupe(opt.label),
+            .value = try self.dupe(opt.value),
+            .description = if (opt.description) |d| try self.dupe(d) else null,
+            .default = opt.default,
+        });
+    }
+
+    pub fn build(self: *CheckboxGroupBuilder) BuildError!schema.Component {
+        const custom_id = self.custom_id orelse return error.MissingCustomId;
+        if (custom_id.len == 0 or custom_id.len > max_custom_id_len) return error.CustomIdTooLong;
+        try validateGroupOptions(self.options.items, 1);
+        if (self.min_values) |n| {
+            if (n > max_group_options) return error.TooManyOptions;
+        }
+        if (self.max_values) |n| {
+            if (n > max_group_options) return error.TooManyOptions;
+        }
+        if (self.min_values) |mn| {
+            if (self.max_values) |mx| {
+                if (mn > mx) return error.MinGreaterThanMax;
+            }
+        }
+        if (self.required != null and self.required.? and self.min_values != null and self.min_values.? == 0) {
+            return error.RequiredZeroMinValues;
+        }
+        return .{
+            .type = @backingInt(schema.ComponentType.checkbox_group),
+            .custom_id = custom_id,
+            .required = self.required,
+            .min_values = self.min_values,
+            .max_values = self.max_values,
+            .options = self.options.items,
+        };
+    }
+};
+
+pub const CheckboxBuilder = struct {
+    arena: std.heap.ArenaAllocator,
+    custom_id: ?[]const u8 = null,
+    default_value: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator) CheckboxBuilder {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+    }
+
+    pub fn deinit(self: *CheckboxBuilder) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn setCustomId(self: *CheckboxBuilder, custom_id: []const u8) !void {
+        self.custom_id = try self.arena.allocator().dupe(u8, custom_id);
+    }
+
+    pub fn setDefault(self: *CheckboxBuilder, value: bool) void {
+        self.default_value = value;
+    }
+
+    pub fn build(self: *CheckboxBuilder) BuildError!schema.Component {
+        const custom_id = self.custom_id orelse return error.MissingCustomId;
+        if (custom_id.len == 0 or custom_id.len > max_custom_id_len) return error.CustomIdTooLong;
+        return .{
+            .type = @backingInt(schema.ComponentType.checkbox),
+            .custom_id = custom_id,
+            .default = self.default_value,
         };
     }
 };
@@ -940,4 +1194,8 @@ pub const ComponentType = struct {
     pub const Separator = schema.ComponentType.separator;
     pub const Container = schema.ComponentType.container;
     pub const Label = schema.ComponentType.label;
+    pub const FileUpload = schema.ComponentType.file_upload;
+    pub const RadioGroup = schema.ComponentType.radio_group;
+    pub const CheckboxGroup = schema.ComponentType.checkbox_group;
+    pub const Checkbox = schema.ComponentType.checkbox;
 };

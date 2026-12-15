@@ -21,14 +21,8 @@ pub fn backoffMs(attempt: u32) u64 {
     return @min(base, 30000);
 }
 
-/// Vida mínima para uma conexão contar como estável: a queda não entra no
-/// backoff exponencial (ex.: close 1001 do LB do Discord após horas/dias
-/// online reconecta já, não espera 30s).
 pub const stable_connection_ms: i64 = 60_000;
 
-/// Delay + próximo contador de backoff após uma queda do gateway. Conexão
-/// estável reseta o backoff; flapping curto continua exponencial a partir
-/// do contador atual.
 pub fn backoffAfterDrop(attempt: u32, lived_ms: i64) struct { delay_ms: u64, attempt: u32 } {
     if (lived_ms >= stable_connection_ms) return .{ .delay_ms = backoffMs(0), .attempt = 1 };
     return .{ .delay_ms = backoffMs(attempt), .attempt = @min(attempt + 1, 16) };
@@ -63,8 +57,7 @@ fn isUnreserved(c: u8) bool {
 
 pub fn encodeEmoji(allocator: std.mem.Allocator, emoji: []const u8) ![]u8 {
     const hex = "0123456789ABCDEF";
-    // Pior caso %XX por byte: aloca o tamanho exato uma única vez em vez de
-    // crescer um writer por realloc; encolhe no final (shrink é in-place).
+
     const out = try allocator.alloc(u8, emoji.len * 3);
     var n: usize = 0;
     for (emoji) |c| {

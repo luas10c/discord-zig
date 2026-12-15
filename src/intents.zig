@@ -48,14 +48,13 @@ pub const GatewayIntentBits = enum(u32) {
     GuildMessagePolls = 1 << 24,
     DirectMessagePolls = 1 << 25,
 
-    // Aliases matching discord.js
     pub const GuildBans = GatewayIntentBits.GuildModeration;
     pub const GuildEmojisAndStickers = GatewayIntentBits.GuildExpressions;
 };
 
 pub fn of(flags: anytype) u32 {
     const FT = @TypeOf(flags);
-    if (FT == GatewayIntentBits) return @intFromEnum(flags);
+    if (FT == GatewayIntentBits) return @backingInt(flags);
 
     const info = @typeInfo(FT);
     if (info == .pointer) {
@@ -64,7 +63,7 @@ pub fn of(flags: anytype) u32 {
                 @compileError("Intent slice elements must be GatewayIntentBits, found " ++ @typeName(info.pointer.child));
             }
             var out: u32 = 0;
-            for (flags) |f| out |= @intFromEnum(f);
+            for (flags) |f| out |= @backingInt(f);
             return out;
         } else if (info.pointer.size == .one and @typeInfo(info.pointer.child) == .array) {
             return of(flags.*);
@@ -75,7 +74,7 @@ pub fn of(flags: anytype) u32 {
             @compileError("Intent array elements must be GatewayIntentBits, found " ++ @typeName(info.array.child));
         }
         var out: u32 = 0;
-        for (flags) |f| out |= @intFromEnum(f);
+        for (flags) |f| out |= @backingInt(f);
         return out;
     }
     if (info == .@"struct" and info.@"struct".is_tuple) {
@@ -84,7 +83,7 @@ pub fn of(flags: anytype) u32 {
             if (@TypeOf(f) != GatewayIntentBits) {
                 @compileError("Intent element in tuple must be GatewayIntentBits, found " ++ @typeName(@TypeOf(f)));
             }
-            out |= @intFromEnum(f);
+            out |= @backingInt(f);
         }
         return out;
     }

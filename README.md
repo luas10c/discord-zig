@@ -2,7 +2,7 @@
 
 Cliente da API oficial do Discord em Zig puro, sem dependências externas. Fala direto com a [documentação oficial](https://docs.discord.com/developers/reference): REST (`GET`, `POST`, `PUT`, `PATCH`, `DELETE` via `fetch.zig`) e Gateway em tempo real (WebSocket com `std` apenas, sem libs).
 
-Requer Zig `0.16.0` ou superior.
+Requer Zig `0.17.1` ou superior.
 
 ## Instalação
 
@@ -300,7 +300,7 @@ CRUD: messages (`get/list/edit/delete/bulk/react/unreact/pin/unpin/typing/crossp
 
 Regra de memória (importante): slices passados inline como `&.{x}` com valores runtime morrem antes do uso em cadeias fundas — os Handles (`reply/editReply/followUp`) copiam embeds/components/attachments na entrada, mas no `Rest` direto amarre arrays em locais (`const arr = [_]T{...};`).
 
-Gaps conhecidos: sem sharding/OAuth2; voz tem codecs+RTP+nacl mas sem join de rede (experimental); sem partials por decisão; handlers rodam no loop do gateway — responda o ack em <3s e faça o resto depois.
+Gaps conhecidos: voz usa o transporte legado xsalsa20 (voice WebSocket + UDP + IP discovery via `VoiceSession`) mas sem DAVE/MLS E2EE (experimental; servidores que exigem DAVE vão rejeitar a sessão); sem partials por decisão; handlers rodam no loop do gateway — responda o ack em <3s e faça o resto depois.
 
 ## Embeds
 
@@ -529,12 +529,25 @@ src/
   heartbeat.zig   // máquina de estado do heartbeat (agenda, ack, timeout), sem socket
   gateway.zig     // opcodes 0-11, encode/decode Hello/Ready/Heartbeat
   events.zig      // Type, nomes estilo discord.js, Payload por evento
-  websockets.zig  // cliente WebSocket wss só com std (handshake, frames, ping/pong)
+  websockets.zig  // cliente WebSocket wss só com std (handshake, frames, ping/pong, permessage-deflate)
+  etf.zig         // codec Erlang External Term Format (encoding=etf do gateway)
   schema.zig      // structs da API (User, Guild, Channel, Message, Emoji, Reaction...)
   snowflake.zig   // parse Snowflake string<->u64 + timestamp/worker/processo
   intents.zig     // bitflags 1<<0..1<<25
   message.zig     // MessageFlags estilo discord.js (Ephemeral, SuppressEmbeds...)
   util.zig        // helpers genéricos (relógio, backoff, headers)
+  attachment.zig  // AttachmentBuilder (anexos de mensagens)
+  cdn.zig         // URLs do CDN (todos os endpoints de imagem)
+  channel.zig     // facade Channel (messages, invites, threads, permissões)
+  collector.zig   // InteractionCollector, MessageCollector, ReactionCollector
+  components.zig  // builders de componentes v1/v2 + modais (File Upload, Radio, Checkbox)
+  formatters.zig  // menções, timestamps e markdown
+  guild.zig       // facades Guild (members, roles, channels, bans, emojis...)
+  member.zig      // facade Member (roles, voice, timeout, permissões)
+  permission.zig  // PermissionFlagsBits estilo discord.js + resolução efetiva
+  poll.zig        // PollBuilder
+  user.zig        // facades User/ClientUser (DMs)
+  voice.zig       // RTP/criptografia de voz + VoiceSession (transporte legado)
 tests/
   mod.zig         // agrega *_tests.zig
 ```

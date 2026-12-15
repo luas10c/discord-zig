@@ -5,11 +5,11 @@ test "gateway opcodes and presence encoding" {
     const allocator = std.testing.allocator;
     const GatewayOpcodes = discord.GatewayOpcodes;
 
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(GatewayOpcodes.Dispatch));
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(GatewayOpcodes.Heartbeat));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(GatewayOpcodes.Identify));
-    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(GatewayOpcodes.PresenceUpdate));
-    try std.testing.expectEqual(@as(u8, 6), @intFromEnum(GatewayOpcodes.Resume));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(GatewayOpcodes.Dispatch));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(GatewayOpcodes.Heartbeat));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(GatewayOpcodes.Identify));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(GatewayOpcodes.PresenceUpdate));
+    try std.testing.expectEqual(@as(u8, 6), @backingInt(GatewayOpcodes.Resume));
 
     const presence_json = try discord.gateway.encodePresenceUpdate(allocator, .{
         .activities = &[_]discord.gateway.Activity{.{
@@ -39,7 +39,7 @@ test "gateway opcodes and presence encoding" {
 
 test "audio stream worker prepares packets" {
     const allocator = std.testing.allocator;
-    const key = [_]u8{0x55} ** 32;
+    const key: [32]u8 = @splat(0x55);
 
     var player = discord.voice.AudioPlayer.init(1234, key);
     var worker = discord.voice.AudioStreamWorker.init(&player);
@@ -57,7 +57,7 @@ test "audio stream worker prepares packets" {
 
 test "schema entitlement and entitlement types" {
     const EntitlementType = discord.EntitlementType;
-    try std.testing.expectEqual(@as(u8, 8), @intFromEnum(EntitlementType.ApplicationSubscription));
+    try std.testing.expectEqual(@as(u8, 8), @backingInt(EntitlementType.ApplicationSubscription));
 
     const ent = discord.Entitlement{
         .id = "ent1",

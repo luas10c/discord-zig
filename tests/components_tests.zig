@@ -279,3 +279,95 @@ test "select menu with required true and min_values 0 returns error" {
     try std.testing.expectError(error.RequiredZeroMinValues, sel.build());
 }
 
+test "file upload radio checkbox builders json" {
+    const allocator = std.testing.allocator;
+
+    var up = components.FileUploadBuilder.init(allocator);
+    defer up.deinit();
+    try up.setCustomId("upload");
+    up.setMinValues(1);
+    up.setMaxValues(2);
+    try up.addFileType("image");
+    try up.addFileType(".pdf");
+    const up_built = try up.build();
+    const up_body = try schema.stringify(allocator, up_built);
+    defer allocator.free(up_body);
+    try std.testing.expectEqualStrings("{\"type\":19,\"custom_id\":\"upload\",\"min_values\":1,\"max_values\":2,\"file_types\":[\"image\",\".pdf\"]}", up_body);
+
+    var radio = components.RadioGroupBuilder.init(allocator);
+    defer radio.deinit();
+    try radio.setCustomId("choice");
+    try radio.addOption(.{ .label = "One", .value = "1" });
+    try std.testing.expectError(error.TooFewOptions, radio.build());
+    try radio.addOption(.{ .label = "Two", .value = "2", .default = true });
+    const radio_built = try radio.build();
+    const radio_body = try schema.stringify(allocator, radio_built);
+    defer allocator.free(radio_body);
+    try std.testing.expectEqualStrings("{\"type\":21,\"custom_id\":\"choice\",\"options\":[{\"label\":\"One\",\"value\":\"1\",\"default\":false},{\"label\":\"Two\",\"value\":\"2\",\"default\":true}]}", radio_body);
+
+    var checks = components.CheckboxGroupBuilder.init(allocator);
+    defer checks.deinit();
+    try checks.setCustomId("opts");
+    checks.setMinValues(1);
+    checks.setMaxValues(2);
+    try checks.addOption(.{ .label = "A", .value = "a" });
+    const checks_built = try checks.build();
+    const checks_body = try schema.stringify(allocator, checks_built);
+    defer allocator.free(checks_body);
+    try std.testing.expectEqualStrings("{\"type\":22,\"custom_id\":\"opts\",\"options\":[{\"label\":\"A\",\"value\":\"a\",\"default\":false}],\"min_values\":1,\"max_values\":2}", checks_body);
+
+    var agree = components.CheckboxBuilder.init(allocator);
+    defer agree.deinit();
+    try agree.setCustomId("agree");
+    agree.setDefault(true);
+    const agree_built = try agree.build();
+    const agree_body = try schema.stringify(allocator, agree_built);
+    defer allocator.free(agree_body);
+    try std.testing.expectEqualStrings("{\"type\":23,\"custom_id\":\"agree\",\"default\":true}", agree_body);
+}
+
+test "label accepts file upload radio and checkbox children" {
+    const allocator = std.testing.allocator;
+
+    var up = components.FileUploadBuilder.init(allocator);
+    defer up.deinit();
+    try up.setCustomId("upload");
+    var label1 = components.LabelBuilder.init(allocator);
+    defer label1.deinit();
+    try label1.setLabel("Attach");
+    try label1.setChild(try up.build());
+    _ = try label1.build();
+
+    var radio = components.RadioGroupBuilder.init(allocator);
+    defer radio.deinit();
+    try radio.setCustomId("r");
+    try radio.addOption(.{ .label = "A", .value = "a" });
+    try radio.addOption(.{ .label = "B", .value = "b" });
+    var label2 = components.LabelBuilder.init(allocator);
+    defer label2.deinit();
+    try label2.setLabel("Pick");
+    try label2.setChild(try radio.build());
+    _ = try label2.build();
+
+    var agree = components.CheckboxBuilder.init(allocator);
+    defer agree.deinit();
+    try agree.setCustomId("agree");
+    var label3 = components.LabelBuilder.init(allocator);
+    defer label3.deinit();
+    try label3.setLabel("Agree");
+    try label3.setChild(try agree.build());
+    _ = try label3.build();
+}
+
+test "modal submit parses checkbox bool value" {
+    const allocator = std.testing.allocator;
+    const body = "{\"type\":5,\"data\":{\"custom_id\":\"m\",\"components\":[{\"type\":18,\"label\":\"Agree\",\"component\":{\"type\":23,\"custom_id\":\"agree\",\"value\":true}}]}}";
+    var parsed = try schema.parse(schema.Interaction, allocator, body);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.data != null);
+    const rows = parsed.value.data.?.components;
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expect(rows[0].label_child != null);
+    try std.testing.expectEqual(@as(u8, 23), rows[0].label_child.?.type);
+    try std.testing.expectEqual(@as(?bool, true), rows[0].label_child.?.bool_value);
+}

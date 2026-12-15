@@ -118,7 +118,3 @@ test "real clock functions" {
     try std.testing.expect(sec > 1700000000);
     try std.testing.expect(ms > 1700000000000);
 }
-
-
-
-

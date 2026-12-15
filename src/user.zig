@@ -50,8 +50,6 @@ pub const User = struct {
                 if (c.rest.createMessage(channel_text, content)) |msg| {
                     return msg;
                 } else |_| {
-                    // Canal memoizado morreu (ex.: DM fechado): descarta a
-                    // memoização e reabre abaixo.
                     _ = c.dm_channels.remove(k);
                 }
             }

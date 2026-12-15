@@ -93,7 +93,8 @@ test "name validation" {
     defer b.deinit();
     try std.testing.expectError(error.NameInvalid, b.build());
 
-    var c = try slash.Command.init(std.testing.allocator, "a" ** 33, "x");
+    const long_name: [33]u8 = @splat('a');
+    var c = try slash.Command.init(std.testing.allocator, &long_name, "x");
     defer c.deinit();
     try std.testing.expectError(error.NameInvalid, c.build());
 }
@@ -119,7 +120,7 @@ test "too many options" {
     defer cmd.deinit();
     var i: usize = 0;
     while (i < 26) : (i += 1) {
-        const name = try std.fmt.allocPrint(std.testing.allocator, "opt{d}", .{i});
+        const name = try std.testing.allocator.print("opt{d}", .{i});
         defer std.testing.allocator.free(name);
         try cmd.addStringOption(name, "d", false);
     }
@@ -264,11 +265,11 @@ test "interaction option helpers" {
 }
 
 const MockReq = struct {
-    method: [8]u8 = [_]u8{0} ** 8,
+    method: [8]u8 = @splat(0),
     method_len: usize = 0,
-    path: [256]u8 = [_]u8{0} ** 256,
+    path: [256]u8 = @splat(0),
     path_len: usize = 0,
-    body: [1024]u8 = [_]u8{0} ** 1024,
+    body: [1024]u8 = @splat(0),
     body_len: usize = 0,
 
     fn methodStr(self: *const MockReq) []const u8 {
@@ -300,7 +301,7 @@ fn mockReadFull(io: std.Io, stream: *std.Io.net.Stream, buf: []u8) !void {
         const ready = try std.posix.poll(&pfd, 10000);
         if (ready == 0) return error.Timeout;
         var data = [_][]u8{buf[off..]};
-        const n = try io.vtable.netRead(io.userdata, stream.socket.handle, &data);
+        const n = try stream.read(io, &data);
         if (n == 0) return error.ConnectionClosed;
         off += n;
     }
@@ -447,7 +448,7 @@ test "interaction handle deferReply and editReply" {
 
     var rest = client.Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var handle = slash.Interaction.init(&rest, .{
@@ -704,7 +705,7 @@ test "interaction handle followUp fetchReply delete autocomplete" {
 
     var rest = client.Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var handle = slash.Interaction.init(&rest, .{
@@ -763,7 +764,7 @@ test "editReply with flags carries v2 flag" {
 
     var rest = client.Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var handle = slash.Interaction.init(&rest, .{
@@ -788,7 +789,7 @@ test "reply without content sends v2 components only" {
 
     var rest = client.Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var handle = slash.Interaction.init(&rest, .{
@@ -811,7 +812,7 @@ test "reply with embeds and components" {
 
     var rest = client.Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var handle = slash.Interaction.init(&rest, .{
@@ -830,7 +831,6 @@ test "reply with embeds and components" {
     try std.testing.expectEqualStrings("{\"type\":4,\"data\":{\"embeds\":[{\"title\":\"Hello\",\"description\":\"World\"}]}}", setup.ctx.reqs[0].bodyStr());
 }
 
-
 test "followUp with poll and reply with files" {
     const allocator = std.testing.allocator;
     const setup = try withInteractionMock(2);
@@ -838,7 +838,7 @@ test "followUp with poll and reply with files" {
 
     var rest = client.Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var handle = slash.Interaction.init(&rest, .{
@@ -880,7 +880,7 @@ test "interaction handle reply with poll" {
 
     var rest = client.Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var handle = slash.Interaction.init(&rest, .{
@@ -915,7 +915,7 @@ test "update and deferUpdate send types 7 and 6" {
 
     var rest = client.Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var handle = slash.Interaction.init(&rest, .{
@@ -999,4 +999,3 @@ test "modal submit with action row getSelectedValues" {
     try std.testing.expectEqual(@as(usize, 1), auto_vals.?.len);
     try std.testing.expectEqualStrings("999888777", auto_vals.?[0]);
 }
-

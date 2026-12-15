@@ -11,6 +11,7 @@ const member_mod = @import("discord-zig").member;
 const poll_mod = @import("discord-zig").poll;
 const attachment_mod = @import("discord-zig").attachment;
 const slash_mod = @import("discord-zig").slash;
+const discord_client = @import("discord-zig").client;
 
 test "url and auth building" {
     var c = Rest.init(std.testing.allocator, std.testing.io, "token123");
@@ -181,7 +182,7 @@ fn gwReadFull(io: std.Io, stream: *std.Io.net.Stream, buf: []u8) !void {
         const ready = try std.posix.poll(&pfd, 10000);
         if (ready == 0) return error.Timeout;
         var data = [_][]u8{buf[off..]};
-        const n = try io.vtable.netRead(io.userdata, stream.socket.handle, &data);
+        const n = try stream.read(io, &data);
         if (n == 0) return error.ConnectionClosed;
         off += n;
     }
@@ -496,7 +497,7 @@ fn checkReconnectMock(setup: *ReSetup) !void {
 }
 
 fn resumeUrlFor(allocator: std.mem.Allocator, port: u16) ![]u8 {
-    return std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/", .{port});
+    return allocator.print("ws://127.0.0.1:{d}/", .{port});
 }
 
 test "op 7 requests reconnect" {
@@ -714,6 +715,8 @@ const HttpScriptMode = enum {
     rate_limit_then_ok,
     global_rate_limit_then_ok,
     blackhole,
+    bad_retry_after_then_ok,
+    ok_with_bucket,
 };
 
 fn httpScriptReadFull(io: std.Io, stream: *std.Io.net.Stream, buf: []u8) !void {
@@ -723,7 +726,7 @@ fn httpScriptReadFull(io: std.Io, stream: *std.Io.net.Stream, buf: []u8) !void {
         const ready = try std.posix.poll(&pfd, 10000);
         if (ready == 0) return error.Timeout;
         var data = [_][]u8{buf[off..]};
-        const n = try io.vtable.netRead(io.userdata, stream.socket.handle, &data);
+        const n = try stream.read(io, &data);
         if (n == 0) return error.ConnectionClosed;
         off += n;
     }
@@ -778,6 +781,25 @@ fn httpScriptRun(ctx: *HttpScriptCtx) !void {
                     const resp = try std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
                     try httpScriptWriteAll(io, &stream, resp);
                 }
+            },
+            .bad_retry_after_then_ok => {
+                if (ctx.hits == 1) {
+                    const body = "{\"message\":\"slow down\",\"retry_after\":0.01,\"global\":false}";
+                    var resp_buf: [512]u8 = undefined;
+                    const resp = try std.fmt.bufPrint(&resp_buf, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: inf\r\nX-RateLimit-Reset-After: -5\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+                    try httpScriptWriteAll(io, &stream, resp);
+                } else {
+                    const body = "{\"id\":\"1\",\"username\":\"bot\"}";
+                    var resp_buf: [256]u8 = undefined;
+                    const resp = try std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+                    try httpScriptWriteAll(io, &stream, resp);
+                }
+            },
+            .ok_with_bucket => {
+                const body = "{\"id\":\"1\",\"username\":\"bot\"}";
+                var resp_buf: [512]u8 = undefined;
+                const resp = try std.fmt.bufPrint(&resp_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-RateLimit-Bucket: abc123hash\r\nX-RateLimit-Scope: user\r\nX-RateLimit-Limit: 5\r\nX-RateLimit-Remaining: 3\r\nX-RateLimit-Reset-After: 1.5\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+                try httpScriptWriteAll(io, &stream, resp);
             },
             .blackhole => {
                 var waited: u32 = 0;
@@ -839,7 +861,7 @@ test "rate limited request retries then succeeds" {
 
     var rest = Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var me = try rest.getCurrentUser();
@@ -856,7 +878,7 @@ test "global rate limit is honored before retry" {
 
     var rest = Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var me = try rest.getCurrentUser();
@@ -874,7 +896,7 @@ test "hung request fails fast with timeout" {
 
     var rest = Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
     rest.timeout_ns = 300 * std.time.ns_per_ms;
 
@@ -885,14 +907,85 @@ test "hung request fails fast with timeout" {
     try std.testing.expectEqual(@as(usize, 1), setup.ctx.hits);
 }
 
+test "invalid retry-after header does not crash and retries" {
+    const allocator = std.testing.allocator;
+    const setup = try withHttpScript(.bad_retry_after_then_ok, 2);
+    defer destroyHttpScript(setup);
+
+    var rest = Rest.init(allocator, std.testing.io, "tok");
+    defer rest.deinit();
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
+    defer allocator.free(rest.base_url);
+
+    var me = try rest.getCurrentUser();
+    defer me.deinit();
+    try std.testing.expectEqualStrings("1", me.value.id);
+    try std.testing.expectEqual(@as(usize, 2), setup.ctx.hits);
+}
+
+test "response rate limit bucket outlives request" {
+    const allocator = std.testing.allocator;
+    const setup = try withHttpScript(.ok_with_bucket, 1);
+    defer destroyHttpScript(setup);
+
+    var rest = Rest.init(allocator, std.testing.io, "tok");
+    defer rest.deinit();
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
+    defer allocator.free(rest.base_url);
+
+    const res = try rest.request(.GET, "/users/@me", null);
+    defer res.deinit(allocator);
+    try std.testing.expectEqualStrings("abc123hash", res.rate_limit.bucket.?);
+    try std.testing.expectEqualStrings("user", res.rate_limit.scope.?);
+    try std.testing.expectEqual(@as(?u64, 3), res.rate_limit.remaining);
+}
+
+test "rest shared across threads" {
+    const allocator = std.testing.allocator;
+    const setup = try withHttpScript(.ok_with_bucket, 8);
+    defer destroyHttpScript(setup);
+
+    var rest = Rest.init(allocator, std.testing.io, "tok");
+    defer rest.deinit();
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
+    defer allocator.free(rest.base_url);
+
+    const Worker = struct {
+        rest: *Rest,
+        allocator: std.mem.Allocator,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            for (0..2) |_| {
+                const res = self.rest.request(.GET, "/users/@me", null) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                defer res.deinit(self.allocator);
+                if (res.rate_limit.bucket == null or !std.mem.eql(u8, res.rate_limit.bucket.?, "abc123hash")) {
+                    self.err = error.BadBucket;
+                    return;
+                }
+            }
+        }
+    };
+
+    var workers: [4]Worker = @splat(.{ .rest = &rest, .allocator = allocator });
+    var threads: [4]std.Thread = undefined;
+    for (&workers, &threads) |*w, *t| t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+    for (&threads) |*t| t.join();
+    for (&workers) |*w| try std.testing.expect(w.err == null);
+    try std.testing.expectEqual(@as(usize, 8), setup.ctx.hits);
+}
+
 const CrudReq = struct {
-    method: [8]u8 = [_]u8{0} ** 8,
+    method: [8]u8 = @splat(0),
     method_len: usize = 0,
-    path: [256]u8 = [_]u8{0} ** 256,
+    path: [256]u8 = @splat(0),
     path_len: usize = 0,
-    body: [1024]u8 = [_]u8{0} ** 1024,
+    body: [1024]u8 = @splat(0),
     body_len: usize = 0,
-    reason: [128]u8 = [_]u8{0} ** 128,
+    reason: [128]u8 = @splat(0),
     reason_len: usize = 0,
 
     fn methodStr(self: *const CrudReq) []const u8 {
@@ -915,7 +1008,7 @@ const CrudReq = struct {
 const CrudMockCtx = struct {
     server: *std.Io.net.Server,
     err: ?anyerror = null,
-    reqs: [32]CrudReq = [_]CrudReq{.{}} ** 32,
+    reqs: [32]CrudReq = @splat(.{}),
     count: usize = 0,
     want: usize = 0,
 };
@@ -950,7 +1043,261 @@ const crud_vanity = "{\"code\":\"vip\",\"uses\":7}";
 const crud_prune = "{\"pruned\":3}";
 const crud_bulkban = "{\"banned_users\":[\"1\",\"2\"]}";
 const crud_thread_member = "{\"id\":\"th1\",\"user_id\":\"u1\",\"join_timestamp\":\"2026-01-01T00:00:00Z\"}";
-const crud_thread_members_list = "[{\"id\":\"th1\",\"user_id\":\"u1\",\"join_timestamp\":\"2026-01-01T00:00:00Z\"}]";const crud_scheduled_event_users = "[{\"guild_scheduled_event_id\":\"ev1\",\"user\":{\"id\":\"u1\",\"username\":\"bob\"}}]";
+const crud_thread_members_list = "[{\"id\":\"th1\",\"user_id\":\"u1\",\"join_timestamp\":\"2026-01-01T00:00:00Z\"}]";
+const crud_scheduled_event_users = "[{\"guild_scheduled_event_id\":\"ev1\",\"user\":{\"id\":\"u1\",\"username\":\"bob\"}}]";
+const crud_gateway_bot = "{\"url\":\"wss://gateway.discord.gg\",\"shards\":9,\"session_start_limit\":{\"total\":1000,\"remaining\":999,\"reset_after\":14400000,\"max_concurrency\":1}}";
+const crud_pins = "{\"items\":[{\"message\":{\"id\":\"M\",\"channel_id\":\"C\",\"author\":{\"id\":\"U\",\"username\":\"u\"},\"content\":\"hi\"},\"pinned_at\":\"2024-01-01T00:00:00Z\"}],\"has_more\":false}";
+const crud_search = "{\"doing_deep_historical_index\":false,\"total_results\":1,\"messages\":[[{\"id\":\"M\",\"channel_id\":\"C\",\"author\":{\"id\":\"U\",\"username\":\"u\"},\"content\":\"hi\"}]]}";
+const crud_preview = "{\"id\":\"G\",\"name\":\"srv\",\"icon\":null,\"splash\":null,\"discovery_splash\":null,\"emojis\":[],\"features\":[],\"approximate_member_count\":42,\"approximate_presence_count\":7,\"description\":\"d\",\"stickers\":[]}";
+const crud_counts = "{\"R1\":3,\"R2\":5}";
+const crud_regions = "[{\"id\":\"us-east\",\"name\":\"US East\",\"optimal\":true,\"deprecated\":false,\"custom\":false}]";
+const crud_integrations = "[{\"id\":\"I1\",\"name\":\"Twitch\",\"type\":\"twitch\",\"enabled\":true,\"account\":{\"id\":\"acc1\",\"name\":\"streamer\",\"type\":\"twitch\"}}]";
+const crud_incidents = "{\"invites_disabled_until\":null,\"dms_disabled_until\":\"2024-01-02T00:00:00Z\"}";
+const crud_voice_state = "{\"guild_id\":\"G\",\"channel_id\":\"C\",\"user_id\":\"U\",\"session_id\":\"sess\",\"deaf\":false,\"mute\":true,\"self_deaf\":false,\"self_mute\":true,\"suppress\":false}";
+const crud_permissions_resp = "{\"permissions\":\"8\"}";
+const crud_application = "{\"id\":\"A1\",\"name\":\"myapp\",\"description\":\"d\"}";
+const crud_activity_instance = "{\"application_id\":\"A1\",\"instance_id\":\"inst1\",\"launch_id\":\"L1\",\"location\":{\"id\":\"loc1\",\"kind\":\"gc\",\"channel_id\":\"C\",\"guild_id\":\"G\"},\"users\":[\"U1\"]}";
+const crud_emoji = "{\"id\":\"E1\",\"name\":\"wave\",\"animated\":false}";
+const crud_emoji_list = "[{\"id\":\"E1\",\"name\":\"wave\",\"animated\":false}]";
+const crud_skus = "[{\"id\":\"S1\",\"type\":5,\"application_id\":\"A1\",\"name\":\"Premium\",\"slug\":\"premium\",\"flags\":4}]";
+const crud_subscriptions = "[{\"id\":\"SUB1\",\"user_id\":\"U\",\"sku_ids\":[\"S1\"],\"entitlement_ids\":[],\"current_period_start\":\"2024-01-01T00:00:00Z\",\"current_period_end\":\"2024-02-01T00:00:00Z\",\"status\":0}]";
+const crud_subscription = "{\"id\":\"SUB1\",\"user_id\":\"U\",\"sku_ids\":[\"S1\"],\"entitlement_ids\":[],\"current_period_start\":\"2024-01-01T00:00:00Z\",\"current_period_end\":\"2024-02-01T00:00:00Z\",\"status\":0}";
+const crud_conn_metadata = "[{\"type\":3,\"key\":\"hours\",\"name\":\"Hours\",\"description\":\"Hours played\"}]";
+const crud_role_connection = "{\"platform_name\":\"Steam\",\"platform_username\":\"uname\",\"metadata\":{\"hours\":\"5\"}}";
+const crud_profile = "{\"username\":\"player1\",\"metadata\":null,\"data\":{\"primary\":{\"season\":\"S3\",\"total_wins\":42},\"dynamic\":[{\"type\":1,\"name\":\"mode\",\"value\":\"ranked\"}]}}";
+const crud_identities = "{\"identities\":[{\"user_id\":\"U\",\"provider_type\":\"steam\",\"provider_issued_user_id\":\"7656\"}]}";
+const crud_connections = "[{\"type\":\"steam\",\"id\":\"conn1\",\"name\":\"player1\",\"verified\":true,\"visibility\":1}]";
+const crud_oauth_token = "{\"access_token\":\"tok123\",\"token_type\":\"Bearer\",\"expires_in\":604800,\"refresh_token\":\"ref1\",\"scope\":\"identify\"}";
+const crud_oauth_me = "{\"application\":{\"id\":\"A1\",\"name\":\"myapp\"},\"scopes\":[\"identify\"],\"expires_at\":\"2025-01-01T00:00:00Z\",\"user\":{\"id\":\"U\",\"username\":\"u\"}}";
+const crud_followed = "{\"channel_id\":\"C\",\"webhook_id\":\"W1\"}";
+const crud_ban_list = "[{\"reason\":\"spam\",\"user\":{\"id\":\"U\",\"username\":\"u\"}}]";
+const crud_sticker = "{\"id\":\"ST1\",\"name\":\"wumpus\",\"description\":\"d\",\"tags\":\"hi\",\"type\":1,\"format_type\":1,\"available\":true}";
+const crud_sticker_pack = "{\"id\":\"P1\",\"stickers\":[],\"name\":\"Pack\",\"sku_id\":\"SK1\",\"description\":\"d\"}";
+const crud_sticker_packs = "{\"sticker_packs\":[{\"id\":\"P1\",\"stickers\":[],\"name\":\"Pack\",\"sku_id\":\"SK1\",\"description\":\"d\"}]}";
+const crud_default_sounds = "[{\"name\":\"airhorn\",\"sound_id\":\"SD1\",\"volume\":1.0,\"available\":true}]";
+const crud_lobby = "{\"id\":\"L1\",\"application_id\":\"A1\",\"metadata\":null,\"members\":[{\"id\":\"U\",\"flags\":1}]}";
+const crud_lobby_member = "{\"id\":\"U\",\"flags\":1}";
+const crud_lobby_members = "[{\"id\":\"U\",\"flags\":1}]";
+const crud_lobby_message = "{\"id\":\"LM1\",\"type\":0,\"content\":\"hello lobby\",\"lobby_id\":\"L1\",\"channel_id\":\"L1\",\"author\":{\"id\":\"U\",\"username\":\"u\"},\"flags\":0,\"application_id\":\"A1\"}";
+const crud_lobby_messages = "[{\"id\":\"LM1\",\"type\":0,\"content\":\"hello lobby\",\"lobby_id\":\"L1\",\"channel_id\":\"L1\",\"author\":{\"id\":\"U\",\"username\":\"u\"},\"flags\":0,\"application_id\":\"A1\"}]";
+const crud_lobby_invite = "{\"code\":\"INV123\"}";
+const crud_job = "{\"status\":2,\"total_users\":2,\"processed_users\":2,\"created_at\":\"2025-01-08T12:00:00.000000+00:00\",\"completed_at\":\"2025-01-08T12:01:00.000000+00:00\",\"error_message\":null}";
+const crud_target_csv = "user_id\n123\n456\n";
+
+fn crudNewRoute(io: std.Io, stream: *std.Io.net.Stream, method: []const u8, path: []const u8) !bool {
+    const is_get = std.mem.eql(u8, method, "GET");
+    const is_delete = std.mem.eql(u8, method, "DELETE");
+    const contains = struct {
+        fn f(haystack: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, haystack, needle) != null;
+        }
+    }.f;
+    if (std.mem.eql(u8, path, "/gateway") or std.mem.eql(u8, path, "/gateway/bot")) {
+        try crudRespond(io, stream, "200 OK", crud_gateway_bot);
+        return true;
+    }
+    if (contains(path, "/messages/pins") and is_get) {
+        try crudRespond(io, stream, "200 OK", crud_pins);
+        return true;
+    }
+    if (contains(path, "/messages/search")) {
+        try crudRespond(io, stream, "200 OK", crud_search);
+        return true;
+    }
+    if (contains(path, "/preview")) {
+        try crudRespond(io, stream, "200 OK", crud_preview);
+        return true;
+    }
+    if (contains(path, "/member-counts")) {
+        try crudRespond(io, stream, "200 OK", crud_counts);
+        return true;
+    }
+    if (contains(path, "/regions")) {
+        try crudRespond(io, stream, "200 OK", crud_regions);
+        return true;
+    }
+    if (contains(path, "/integrations")) {
+        if (is_delete) {
+            try crudRespond(io, stream, "204 No Content", "");
+        } else {
+            try crudRespond(io, stream, "200 OK", crud_integrations);
+        }
+        return true;
+    }
+    if (contains(path, "/incident-actions")) {
+        try crudRespond(io, stream, "200 OK", crud_incidents);
+        return true;
+    }
+    if (contains(path, "/voice-states")) {
+        if (std.mem.eql(u8, method, "PATCH")) {
+            try crudRespond(io, stream, "204 No Content", "");
+        } else {
+            try crudRespond(io, stream, "200 OK", crud_voice_state);
+        }
+        return true;
+    }
+    if (contains(path, "/permissions/member/") or contains(path, "/permissions/role/")) {
+        try crudRespond(io, stream, "200 OK", crud_permissions_resp);
+        return true;
+    }
+    if (std.mem.eql(u8, path, "/applications/@me")) {
+        try crudRespond(io, stream, "200 OK", crud_application);
+        return true;
+    }
+    if (contains(path, "/activity-instances/")) {
+        try crudRespond(io, stream, "200 OK", crud_activity_instance);
+        return true;
+    }
+    if (contains(path, "/role-connections/metadata")) {
+        try crudRespond(io, stream, "200 OK", crud_conn_metadata);
+        return true;
+    }
+    if (contains(path, "/role-connection")) {
+        if (is_delete) {
+            try crudRespond(io, stream, "204 No Content", "");
+        } else {
+            try crudRespond(io, stream, "200 OK", crud_role_connection);
+        }
+        return true;
+    }
+    if (contains(path, "/profile")) {
+        if (std.mem.eql(u8, method, "PATCH")) {
+            try crudRespond(io, stream, "204 No Content", "");
+        } else {
+            try crudRespond(io, stream, "200 OK", crud_profile);
+        }
+        return true;
+    }
+    if (contains(path, "/application-identities")) {
+        if (contains(path, "/delete")) {
+            try crudRespond(io, stream, "204 No Content", "");
+        } else {
+            try crudRespond(io, stream, "200 OK", crud_identities);
+        }
+        return true;
+    }
+    if (std.mem.eql(u8, path, "/users/@me/connections")) {
+        try crudRespond(io, stream, "200 OK", crud_connections);
+        return true;
+    }
+    if (std.mem.eql(u8, path, "/oauth2/token/revoke")) {
+        try crudRespond(io, stream, "204 No Content", "");
+        return true;
+    }
+    if (std.mem.eql(u8, path, "/oauth2/token")) {
+        try crudRespond(io, stream, "200 OK", crud_oauth_token);
+        return true;
+    }
+    if (std.mem.eql(u8, path, "/oauth2/@me")) {
+        try crudRespond(io, stream, "200 OK", crud_oauth_me);
+        return true;
+    }
+    if (contains(path, "/entitlements/") and is_get) {
+        try crudRespond(io, stream, "200 OK", "{\"id\":\"ENT1\",\"sku_id\":\"S1\",\"application_id\":\"A1\",\"type\":8}");
+        return true;
+    }
+    if (contains(path, "/subscriptions")) {
+        if (contains(path, "/subscriptions/")) {
+            try crudRespond(io, stream, "200 OK", crud_subscription);
+        } else {
+            try crudRespond(io, stream, "200 OK", crud_subscriptions);
+        }
+        return true;
+    }
+    if (contains(path, "/skus")) {
+        try crudRespond(io, stream, "200 OK", crud_skus);
+        return true;
+    }
+    if (std.mem.startsWith(u8, path, "/stickers/")) {
+        try crudRespond(io, stream, "200 OK", crud_sticker);
+        return true;
+    }
+    if (std.mem.eql(u8, path, "/sticker-packs")) {
+        try crudRespond(io, stream, "200 OK", crud_sticker_packs);
+        return true;
+    }
+    if (std.mem.startsWith(u8, path, "/sticker-packs/")) {
+        try crudRespond(io, stream, "200 OK", crud_sticker_pack);
+        return true;
+    }
+    if (std.mem.eql(u8, path, "/soundboard-default-sounds")) {
+        try crudRespond(io, stream, "200 OK", crud_default_sounds);
+        return true;
+    }
+    if (contains(path, "/target-users")) {
+        if (contains(path, "job-status")) {
+            try crudRespond(io, stream, "200 OK", crud_job);
+        } else if (is_get) {
+            try crudRespond(io, stream, "200 OK", crud_target_csv);
+        } else {
+            try crudRespond(io, stream, "204 No Content", "");
+        }
+        return true;
+    }
+    if (contains(path, "/lobbies")) {
+        if (contains(path, "/invites")) {
+            try crudRespond(io, stream, "200 OK", crud_lobby_invite);
+        } else if (contains(path, "moderation-metadata")) {
+            try crudRespond(io, stream, "204 No Content", "");
+        } else if (contains(path, "/members/bulk")) {
+            try crudRespond(io, stream, "200 OK", crud_lobby_members);
+        } else if (contains(path, "/members/")) {
+            if (is_delete) {
+                try crudRespond(io, stream, "204 No Content", "");
+            } else {
+                try crudRespond(io, stream, "200 OK", crud_lobby_member);
+            }
+        } else if (contains(path, "/messages")) {
+            if (is_get) {
+                try crudRespond(io, stream, "200 OK", crud_lobby_messages);
+            } else {
+                try crudRespond(io, stream, "200 OK", crud_lobby_message);
+            }
+        } else if (contains(path, "/channel-linking")) {
+            try crudRespond(io, stream, "200 OK", crud_lobby);
+        } else if (is_delete) {
+            try crudRespond(io, stream, "204 No Content", "");
+        } else {
+            try crudRespond(io, stream, "200 OK", crud_lobby);
+        }
+        return true;
+    }
+    if (contains(path, "/followers")) {
+        try crudRespond(io, stream, "200 OK", crud_followed);
+        return true;
+    }
+    if (contains(path, "/bans?") or std.mem.endsWith(u8, path, "/bans")) {
+        try crudRespond(io, stream, "200 OK", crud_ban_list);
+        return true;
+    }
+    if (contains(path, "/widget.png")) {
+        try crudRespond(io, stream, "200 OK", crud_msg);
+        return true;
+    }
+    if (contains(path, "/templates/")) {
+        if (is_delete) {
+            try crudRespond(io, stream, "204 No Content", "");
+        } else {
+            try crudRespond(io, stream, "200 OK", crud_template);
+        }
+        return true;
+    }
+    if (std.mem.startsWith(u8, path, "/applications/") and contains(path, "/emojis")) {
+        if (is_delete) {
+            try crudRespond(io, stream, "204 No Content", "");
+        } else if (std.mem.endsWith(u8, path, "/emojis")) {
+            if (is_get) {
+                try crudRespond(io, stream, "200 OK", crud_emoji_list);
+            } else {
+                try crudRespond(io, stream, "200 OK", crud_emoji);
+            }
+        } else {
+            try crudRespond(io, stream, "200 OK", crud_emoji);
+        }
+        return true;
+    }
+    return false;
+}
 
 fn crudRespond(io: std.Io, stream: *std.Io.net.Stream, status: []const u8, body: []const u8) !void {
     var resp_buf: [256]u8 = undefined;
@@ -1016,6 +1363,7 @@ fn crudRun(ctx: *CrudMockCtx) !void {
         if (content_len > 0) try httpScriptReadFull(io, &stream, slot.body[0..content_len]);
         slot.body_len = content_len;
 
+        if (try crudNewRoute(io, &stream, slot.methodStr(), slot.pathStr())) continue;
         const m = slot.methodStr();
         const p = slot.pathStr();
         const is_delete = std.mem.eql(u8, m, "DELETE");
@@ -1243,7 +1591,7 @@ test "crud messages channels guilds members roles" {
 
     var rest = Rest.init(allocator, std.testing.io, "tok");
     defer rest.deinit();
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     defer allocator.free(rest.base_url);
 
     var got = try rest.getMessage("C", "M");
@@ -1721,13 +2069,13 @@ test "attachments upload sends multipart with payload" {
 
 fn crudRest(allocator: std.mem.Allocator, setup: *CrudMockSetup) !Rest {
     var rest = Rest.init(allocator, std.testing.io, "tok");
-    rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     return rest;
 }
 
 fn crudClient(allocator: std.mem.Allocator, setup: *CrudMockSetup) !Client {
     var client = Client.init(allocator, std.testing.io, .{});
-    client.rest.base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{setup.port});
+    client.rest.base_url = try allocator.print("http://127.0.0.1:{d}", .{setup.port});
     return client;
 }
 
@@ -1812,7 +2160,7 @@ test "member permissionsIn resolves channel overwrites" {
     };
     const chan = schema.Channel{
         .id = "C",
-        .permission_overwrites = &.{.{ .id = "10", .@"type" = 0, .allow = "0", .deny = "1024" }},
+        .permission_overwrites = &.{.{ .id = "10", .type = 0, .allow = "0", .deny = "1024" }},
     };
     const bits = try m.permissionsIn(chan, &roles, "99");
     try std.testing.expectEqual(@as(u64, 0), bits);
@@ -1944,7 +2292,6 @@ test "Client.init supports discord.js GatewayIntentBits .intents exclusively" {
     try std.testing.expectEqual(expected, client.session.config.intents);
     try std.testing.expectEqual(expected, client.session.intentsOrDefault());
 
-    // Default (no intents passed)
     var c_def = Client.init(std.testing.allocator, std.testing.io, .{});
     defer c_def.deinit();
     try std.testing.expectEqual(@as(u32, 0), c_def.session.config.intents);
@@ -1981,7 +2328,7 @@ test "permissionOverwrites.set batch overwrite" {
         .{
             .id = "1544569004075782207",
             .kind = schema.OverwriteType.member,
-            .allow = .{ @import("discord-zig").permission.view_channel },
+            .allow = .{@import("discord-zig").permission.view_channel},
         },
     }, "privacy update");
     defer res.deinit();
@@ -2068,12 +2415,12 @@ test "PermissionsBitField.Flags with permissionOverwrites.set" {
         .{
             .id = "1098316516774129684",
             .allow = .{},
-            .deny = .{ PermissionsBitField.Flags.ViewChannel },
+            .deny = .{PermissionsBitField.Flags.ViewChannel},
         },
         .{
             .id = "1544569004075782207",
             .kind = schema.OverwriteType.member,
-            .allow = .{ PermissionsBitField.Flags.ViewChannel },
+            .allow = .{PermissionsBitField.Flags.ViewChannel},
         },
     }, null);
     defer res.deinit();
@@ -2146,16 +2493,16 @@ test "guild channels create with permissionOverwrites and type" {
     var g = guild_mod.Guild.init(&client, "1098316516774129684");
     var created = try g.channels.create(.{
         .name = "tickets",
-        .@"type" = ChannelType.guild_text,
+        .type = ChannelType.guild_text,
         .permissionOverwrites = &[_]PermissionOverwrite{
             .{
                 .id = "1098316516774129684",
                 .allow = &[_]u64{},
-                .deny = &[_]u64{ PermissionsBitField.Flags.ViewChannel },
+                .deny = &[_]u64{PermissionsBitField.Flags.ViewChannel},
             },
             .{
                 .id = "1544569004075782207",
-                .allow = &[_]u64{ PermissionsBitField.Flags.ViewChannel },
+                .allow = &[_]u64{PermissionsBitField.Flags.ViewChannel},
                 .deny = &[_]u64{},
             },
         },
@@ -2187,7 +2534,7 @@ test "guild channels create ChannelType.GuildVoice identical to discord.js" {
     var g = guild_mod.Guild.init(&client, "1098316516774129684");
     var created = try g.channels.create(.{
         .name = "General Voice",
-        .@"type" = ChannelType.GuildVoice,
+        .type = ChannelType.GuildVoice,
     });
     defer created.deinit();
 
@@ -2202,21 +2549,20 @@ test "ChannelType values match discord.js 14.22.1 specification" {
     const discord = @import("discord-zig");
     const ChannelType = discord.ChannelType;
 
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(ChannelType.GuildText));
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(ChannelType.DM));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(ChannelType.GuildVoice));
-    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(ChannelType.GroupDM));
-    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(ChannelType.GuildCategory));
-    try std.testing.expectEqual(@as(u8, 5), @intFromEnum(ChannelType.GuildAnnouncement));
-    try std.testing.expectEqual(@as(u8, 10), @intFromEnum(ChannelType.AnnouncementThread));
-    try std.testing.expectEqual(@as(u8, 11), @intFromEnum(ChannelType.PublicThread));
-    try std.testing.expectEqual(@as(u8, 12), @intFromEnum(ChannelType.PrivateThread));
-    try std.testing.expectEqual(@as(u8, 13), @intFromEnum(ChannelType.GuildStageVoice));
-    try std.testing.expectEqual(@as(u8, 14), @intFromEnum(ChannelType.GuildDirectory));
-    try std.testing.expectEqual(@as(u8, 15), @intFromEnum(ChannelType.GuildForum));
-    try std.testing.expectEqual(@as(u8, 16), @intFromEnum(ChannelType.GuildMedia));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(ChannelType.GuildText));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(ChannelType.DM));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(ChannelType.GuildVoice));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(ChannelType.GroupDM));
+    try std.testing.expectEqual(@as(u8, 4), @backingInt(ChannelType.GuildCategory));
+    try std.testing.expectEqual(@as(u8, 5), @backingInt(ChannelType.GuildAnnouncement));
+    try std.testing.expectEqual(@as(u8, 10), @backingInt(ChannelType.AnnouncementThread));
+    try std.testing.expectEqual(@as(u8, 11), @backingInt(ChannelType.PublicThread));
+    try std.testing.expectEqual(@as(u8, 12), @backingInt(ChannelType.PrivateThread));
+    try std.testing.expectEqual(@as(u8, 13), @backingInt(ChannelType.GuildStageVoice));
+    try std.testing.expectEqual(@as(u8, 14), @backingInt(ChannelType.GuildDirectory));
+    try std.testing.expectEqual(@as(u8, 15), @backingInt(ChannelType.GuildForum));
+    try std.testing.expectEqual(@as(u8, 16), @backingInt(ChannelType.GuildMedia));
 
-    // Deprecated aliases in discord.js
     try std.testing.expectEqual(ChannelType.GuildAnnouncement, ChannelType.GuildNews);
     try std.testing.expectEqual(ChannelType.AnnouncementThread, ChannelType.GuildNewsThread);
     try std.testing.expectEqual(ChannelType.PublicThread, ChannelType.GuildPublicThread);
@@ -2465,21 +2811,17 @@ test "channel threads members facade operations" {
 
     var c = discord.channel.Channel.init(&client, "C_THREAD");
 
-    // 1. fetch all members
     var list = try c.threads.members.fetchAll(50);
     defer list.deinit();
     try std.testing.expectEqual(@as(usize, 1), list.value.len);
     try std.testing.expectEqualStrings("th1", list.value[0].id.?);
 
-    // 2. fetch single member
     var member = try c.threads.members.fetch("u1");
     defer member.deinit();
     try std.testing.expectEqualStrings("u1", member.value.user_id.?);
 
-    // 3. add member
     try c.threads.members.add("u2");
 
-    // 4. remove member
     try c.threads.members.remove("u2");
 
     try std.testing.expect(setup.ctx.err == null);
@@ -2576,4 +2918,372 @@ test "threads archived and members" {
     try std.testing.expectEqual(@as(usize, 4), setup.ctx.count);
     try std.testing.expectEqualStrings("/channels/C/threads/archived/public?limit=10", setup.ctx.reqs[0].pathStr());
     try std.testing.expectEqualStrings("/channels/C/threads/archived/private?before=100&limit=10", setup.ctx.reqs[1].pathStr());
+}
+
+test "extended rest channels guilds pins reactions" {
+    const allocator = std.testing.allocator;
+    const setup = try withCrudMock(19);
+    defer destroyCrudMock(setup);
+    var client = try crudClient(allocator, setup);
+    defer allocator.free(client.rest.base_url);
+    defer client.deinit();
+    const rest = &client.rest;
+
+    var bot = try rest.getGatewayBot();
+    defer bot.deinit();
+    try std.testing.expectEqual(@as(u32, 9), bot.value.shards);
+    try std.testing.expectEqualStrings("wss://gateway.discord.gg", bot.value.url);
+
+    var pins = try rest.listPinnedMessages("C", null, 50);
+    defer pins.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pins.value.items.len);
+    try std.testing.expectEqualStrings("M", pins.value.items[0].message.id);
+    try std.testing.expect(!pins.value.has_more);
+
+    try rest.pinMessage("C", "M", null);
+    try rest.deleteUserReaction("C", "M", "🔥", "U");
+    try rest.deleteAllReactions("C", "M");
+    try rest.deleteAllReactionsForEmoji("C", "M", "🔥");
+
+    var followed = try rest.followAnnouncementChannel("C", "T", null);
+    defer followed.deinit();
+    try std.testing.expectEqualStrings("W1", followed.value.webhook_id);
+
+    var preview = try rest.getGuildPreview("G");
+    defer preview.deinit();
+    try std.testing.expectEqual(@as(u32, 42), preview.value.approximate_member_count);
+
+    var bans = try rest.listBans("G", 100, null, null);
+    defer bans.deinit();
+    try std.testing.expectEqual(@as(usize, 1), bans.value.len);
+    try std.testing.expectEqualStrings("spam", bans.value[0].reason.?);
+
+    var counts = try rest.getRoleMemberCounts("G");
+    defer counts.deinit();
+    try std.testing.expectEqual(@as(u32, 3), counts.value.get("R1").?);
+    try std.testing.expectEqual(@as(usize, 2), counts.value.counts.len);
+
+    var regions = try rest.listVoiceRegions();
+    defer regions.deinit();
+    try std.testing.expectEqualStrings("us-east", regions.value[0].id);
+
+    var integrations = try rest.listIntegrations("G");
+    defer integrations.deinit();
+    try std.testing.expectEqualStrings("twitch", integrations.value[0].type);
+    try rest.deleteIntegration("G", "I1", null);
+
+    var incidents = try rest.modifyIncidentActions("G", null, "2024-01-02T00:00:00Z");
+    defer incidents.deinit();
+    try std.testing.expectEqualStrings("2024-01-02T00:00:00Z", incidents.value.dms_disabled_until.?);
+
+    var perms = try rest.getChannelMemberPermissions("C", "U", null);
+    defer perms.deinit();
+    try std.testing.expectEqualStrings("8", perms.value.permissions);
+
+    var vstate = try rest.getCurrentUserVoiceState("G");
+    defer vstate.deinit();
+    try std.testing.expectEqualStrings("sess", vstate.value.session_id);
+    try rest.modifyUserVoiceState("G", "U", null, true);
+
+    const img = try rest.fetchWidgetImage("G");
+    defer allocator.free(img);
+    try std.testing.expect(img.len > 0);
+
+    var found = try rest.searchGuildMessages("G", .{ .content = "hi", .limit = @as(u32, 5) });
+    defer found.deinit();
+    try std.testing.expectEqual(@as(u32, 1), found.value.total_results);
+    try std.testing.expectEqualStrings("M", found.value.messages[0][0].id);
+
+    try std.testing.expect(setup.ctx.err == null);
+    try std.testing.expectEqual(@as(usize, 19), setup.ctx.count);
+    try std.testing.expectEqualStrings("/channels/C/messages/pins/M", setup.ctx.reqs[2].pathStr());
+    try std.testing.expectEqualStrings("/channels/C/messages/M/reactions/%F0%9F%94%A5/U", setup.ctx.reqs[3].pathStr());
+    try std.testing.expectEqualStrings("/guilds/G/messages/search?limit=5&content=hi", setup.ctx.reqs[18].pathStr());
+}
+
+test "extended rest applications users oauth2 identity" {
+    const allocator = std.testing.allocator;
+    const setup = try withCrudMock(20);
+    defer destroyCrudMock(setup);
+    var client = try crudClient(allocator, setup);
+    defer allocator.free(client.rest.base_url);
+    defer client.deinit();
+    const rest = &client.rest;
+
+    var app = try rest.getCurrentApplication();
+    defer app.deinit();
+    try std.testing.expectEqualStrings("A1", app.value.id);
+
+    var edited_app = try rest.editCurrentApplication(.{ .name = "renamed" });
+    defer edited_app.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, setup.ctx.reqs[1].bodyStr(), "\"name\":\"renamed\"") != null);
+
+    var instance = try rest.getActivityInstance("A1", "inst1");
+    defer instance.deinit();
+    try std.testing.expectEqualStrings("loc1", instance.value.location.id);
+
+    var emojis = try rest.listApplicationEmojis("A1");
+    defer emojis.deinit();
+    try std.testing.expectEqualStrings("wave", emojis.value[0].name.?);
+
+    var created_emoji = try rest.createApplicationEmoji("A1", "wave", "data:image/png;base64,AAAA");
+    defer created_emoji.deinit();
+    try std.testing.expectEqualStrings("E1", created_emoji.value.id.?);
+
+    var skus = try rest.listSKUs("A1");
+    defer skus.deinit();
+    try std.testing.expectEqualStrings("premium", skus.value[0].slug);
+
+    var subs = try rest.listSkuSubscriptions("S1", "U", 50, null, null);
+    defer subs.deinit();
+    try std.testing.expectEqualStrings("SUB1", subs.value[0].id);
+
+    var metadata = try rest.getApplicationRoleConnectionMetadata("A1");
+    defer metadata.deinit();
+    try std.testing.expectEqualStrings("hours", metadata.value[0].key);
+
+    var me = try rest.modifyCurrentUser(.{ .username = "newname" });
+    defer me.deinit();
+    try std.testing.expectEqualStrings("U", me.value.id);
+
+    var conns = try rest.getCurrentUserConnections("usertoken");
+    defer conns.deinit();
+    try std.testing.expectEqualStrings("steam", conns.value[0].type);
+
+    var dm = try rest.createGroupDm("usertoken", &.{"tok2"}, &.{.{ .user_id = "U2", .nick = "friend" }});
+    defer dm.deinit();
+    try std.testing.expectEqualStrings("C", dm.value.id);
+
+    var role_conn = try rest.getApplicationRoleConnection("usertoken", "A1");
+    defer role_conn.deinit();
+    try std.testing.expectEqualStrings("uname", role_conn.value.platform_username.?);
+
+    var updated_conn = try rest.updateApplicationRoleConnection("usertoken", "A1", null, "uname2", &.{.{ .key = "hours", .value = "9" }});
+    defer updated_conn.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, setup.ctx.reqs[12].bodyStr(), "\"hours\":\"9\"") != null);
+
+    var authz = try rest.getCurrentAuthorization("usertoken");
+    defer authz.deinit();
+    try std.testing.expectEqualStrings("identify", authz.value.scopes[0]);
+
+    var token = try rest.exchangeAuthorizationCode("cid", "secret", "code123", "http://localhost/cb");
+    defer token.deinit();
+    try std.testing.expectEqualStrings("tok123", token.value.access_token);
+    try std.testing.expect(std.mem.indexOf(u8, setup.ctx.reqs[14].bodyStr(), "grant_type=authorization_code") != null);
+    try std.testing.expect(std.mem.indexOf(u8, setup.ctx.reqs[14].bodyStr(), "code=code123") != null);
+
+    var refreshed = try rest.refreshOAuth2Token("cid", "secret", "ref1");
+    defer refreshed.deinit();
+    try std.testing.expectEqualStrings("tok123", refreshed.value.access_token);
+
+    var cc = try rest.clientCredentialsToken("cid", "secret", "identify");
+    defer cc.deinit();
+    try std.testing.expectEqualStrings("Bearer", cc.value.token_type);
+
+    try rest.revokeOAuth2Token("cid", "secret", "tok123", null);
+
+    var profile = try rest.getApplicationIdentityProfile("A1", "U", "7656");
+    defer profile.deinit();
+    try std.testing.expectEqualStrings("player1", profile.value.username.?);
+    try rest.updateApplicationIdentityProfile("A1", "U", "7656", "{\"username\":\"p2\"}");
+
+    try std.testing.expect(setup.ctx.err == null);
+    try std.testing.expectEqual(@as(usize, 20), setup.ctx.count);
+    try std.testing.expectEqualStrings("/oauth2/token", setup.ctx.reqs[14].pathStr());
+    try std.testing.expectEqualStrings("/users/@me/applications/A1/role-connection", setup.ctx.reqs[11].pathStr());
+}
+
+test "oauth2 authorization url builder" {
+    const allocator = std.testing.allocator;
+    const url = try Rest.oauth2AuthorizationUrl(allocator, "123", "http://localhost:8080/cb", &.{ "identify", "guilds" }, .{
+        .state = "a b",
+        .permissions = @as(u64, 8),
+        .disable_guild_select = true,
+    });
+    defer allocator.free(url);
+    try std.testing.expectEqualStrings("https://discord.com/oauth2/authorize?client_id=123&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcb&scope=identify%20guilds&state=a%20b&permissions=8&disable_guild_select=true", url);
+}
+
+test "extended rest lobbies stickers invites webhooks" {
+    const allocator = std.testing.allocator;
+    const setup = try withCrudMock(20);
+    defer destroyCrudMock(setup);
+    var client = try crudClient(allocator, setup);
+    defer allocator.free(client.rest.base_url);
+    defer client.deinit();
+    const rest = &client.rest;
+
+    var sticker = try rest.getSticker("ST1");
+    defer sticker.deinit();
+    try std.testing.expectEqualStrings("wumpus", sticker.value.name);
+
+    var packs = try rest.listStickerPacks();
+    defer packs.deinit();
+    try std.testing.expectEqualStrings("Pack", packs.value.sticker_packs[0].name);
+
+    var pack = try rest.getStickerPack("P1");
+    defer pack.deinit();
+    try std.testing.expectEqualStrings("P1", pack.value.id);
+
+    var sounds = try rest.listDefaultSoundboardSounds();
+    defer sounds.deinit();
+    try std.testing.expectEqualStrings("airhorn", sounds.value[0].name);
+
+    var lobby = try rest.createLobby("usertoken", "{}");
+    defer lobby.deinit();
+    try std.testing.expectEqualStrings("L1", lobby.value.id);
+
+    var member = try rest.addLobbyMember("usertoken", "L1", "U", &.{.{ .key = "k", .value = "v" }}, 1, "hero");
+    defer member.deinit();
+    try std.testing.expectEqualStrings("U", member.value.id);
+
+    var bulk = try rest.bulkUpdateLobbyMembers("usertoken", "L1", &.{.{ .id = "U", .flags = 1 }});
+    defer bulk.deinit();
+    try std.testing.expectEqual(@as(usize, 1), bulk.value.len);
+
+    var msg = try rest.sendLobbyMessage("usertoken", "L1", "hello lobby", &.{}, null);
+    defer msg.deinit();
+    try std.testing.expectEqualStrings("LM1", msg.value.id);
+
+    var msgs = try rest.listLobbyMessages("usertoken", "L1", 50);
+    defer msgs.deinit();
+    try std.testing.expectEqual(@as(usize, 1), msgs.value.len);
+
+    var linked = try rest.linkLobbyChannel("usertoken", "L1", "C");
+    defer linked.deinit();
+    try std.testing.expect(linked.value.linked_channel == null);
+
+    try rest.updateLobbyMessageModerationMetadata("L1", "LM1", &.{.{ .key = "decision", .value = "allow" }});
+    try rest.leaveLobby("usertoken", "L1");
+
+    var invite = try rest.createLobbyChannelInviteForSelf("usertoken", "L1");
+    defer invite.deinit();
+    try std.testing.expectEqualStrings("INV123", invite.value.code);
+
+    var invite2 = try rest.createLobbyChannelInviteForUser("L1", "U");
+    defer invite2.deinit();
+    try std.testing.expectEqualStrings("INV123", invite2.value.code);
+
+    const csv = try rest.getInviteTargetUsersCsv("CODE1");
+    defer allocator.free(csv);
+    try std.testing.expect(std.mem.indexOf(u8, csv, "user_id") != null);
+
+    try rest.addInviteTargetUser("CODE1", "123", null);
+    try rest.bulkAddInviteTargetUsers("CODE1", &.{ "123", "456" });
+
+    var job = try rest.getInviteTargetUsersJobStatus("CODE1", null);
+    defer job.deinit();
+    try std.testing.expectEqual(@as(u8, 2), job.value.status);
+
+    try rest.executeWebhookGithub("W", "tok", "{\"payload\":\"x\"}");
+    try rest.executeWebhookSlack("W", "tok", "{\"text\":\"x\"}");
+
+    try std.testing.expect(setup.ctx.err == null);
+    try std.testing.expectEqual(@as(usize, 20), setup.ctx.count);
+}
+
+test "shard manager starts shards and reports failures" {
+    const allocator = std.testing.allocator;
+    const intents_mod = @import("discord-zig").intents;
+    const on_shard = struct {
+        fn f(_: u32, _: u32, _: *Client) void {}
+    }.f;
+    var mgr = try discord_client.ShardManager.init(allocator, std.testing.io, "badtoken", 2, intents_mod.defaults(), .{}, null, on_shard);
+    defer mgr.deinit();
+    mgr.base_url = try allocator.dupe(u8, "http://127.0.0.1:1");
+    mgr.max_concurrency = 2;
+    mgr.identify_delay_ms = 0;
+    try mgr.start();
+    try std.testing.expectEqual(@as(u32, 2), mgr.shardCount());
+    try std.testing.expectEqual(@as(u32, 1), mgr.client(1).session.config.shard.?[0]);
+    mgr.join();
+    try std.testing.expect(mgr.results[0] != null);
+    try std.testing.expect(mgr.results[1] != null);
+}
+
+test "channel joinVoice queues gateway voice state" {
+    const allocator = std.testing.allocator;
+    var client = Client.init(allocator, std.testing.io, .{});
+    defer client.deinit();
+
+    var chan = channel_mod.Channel.initWithGuild(&client, "G1", "C1");
+    _ = try chan.joinVoice(false, true);
+    try std.testing.expect(client.voice_request != null);
+    try std.testing.expectEqualStrings("G1", client.voice_request.?.guild_id);
+    try std.testing.expectEqualStrings("C1", client.voice_request.?.channel_id.?);
+    try std.testing.expect(client.voice_request.?.self_deaf);
+
+    try client.leaveVoiceChannel("G1");
+    try std.testing.expect(client.voice_request.?.channel_id == null);
+}
+
+test "shard manager recommended count fails fast without network" {
+    const allocator = std.testing.allocator;
+    var rest = Rest.init(allocator, std.testing.io, "tok");
+    defer rest.deinit();
+    rest.base_url = try allocator.dupe(u8, "http://127.0.0.1:1");
+    defer allocator.free(rest.base_url);
+    const on_shard = struct {
+        fn f(_: u32, _: u32, _: *Client) void {}
+    }.f;
+    if (discord_client.ShardManager.initRecommended(allocator, std.testing.io, &rest, "tok", 0, .{}, null, on_shard)) |mgr| {
+        var m = mgr;
+        m.deinit();
+        return error.TestUnexpectedSuccess;
+    } else |_| {}
+}
+
+test "shard manager recommended count from gateway bot" {
+    const allocator = std.testing.allocator;
+    const setup = try withCrudMock(1);
+    defer destroyCrudMock(setup);
+    var client = try crudClient(allocator, setup);
+    defer allocator.free(client.rest.base_url);
+    defer client.deinit();
+
+    const on_shard = struct {
+        fn f(_: u32, _: u32, _: *Client) void {}
+    }.f;
+    var mgr = try discord_client.ShardManager.initRecommended(allocator, std.testing.io, &client.rest, "tok", 0, .{}, null, on_shard);
+    defer mgr.deinit();
+    try std.testing.expectEqual(@as(u32, 9), mgr.shardCount());
+    try std.testing.expectEqual(@as(u32, 1), mgr.max_concurrency);
+    try std.testing.expectEqualStrings("/gateway/bot", setup.ctx.reqs[0].pathStr());
+}
+
+test "client stop flag short-circuits serveForever" {
+    const allocator = std.testing.allocator;
+    var client = Client.init(allocator, std.testing.io, .{});
+    defer client.deinit();
+    client.destroy();
+    try client.serveForever();
+}
+
+test "webhook signature verification and payload parse" {
+    const allocator = std.testing.allocator;
+    const key_pair = std.crypto.sign.Ed25519.KeyPair.generate(std.testing.io);
+    const timestamp = "2024-01-01T00:00:00Z";
+    const body = "{\"version\":1,\"application_id\":\"A1\",\"type\":0}";
+    var message_buf: [256]u8 = undefined;
+    const message = try std.fmt.bufPrint(&message_buf, "{s}{s}", .{ timestamp, body });
+    const signature = try key_pair.sign(message, null);
+
+    const pub_hex = try allocator.print("{x}", .{key_pair.public_key.toBytes()});
+    defer allocator.free(pub_hex);
+    const sig_hex = try allocator.print("{x}", .{signature.toBytes()});
+    defer allocator.free(sig_hex);
+
+    try std.testing.expect(discord_client.verifyWebhookSignature(allocator, pub_hex, sig_hex, timestamp, body));
+    try std.testing.expect(!discord_client.verifyWebhookSignature(allocator, pub_hex, sig_hex, timestamp, "{\"version\":1}"));
+    try std.testing.expect(!discord_client.verifyWebhookSignature(allocator, pub_hex, "00", timestamp, body));
+
+    var ping = try discord_client.parseWebhookEvent(allocator, body);
+    defer ping.deinit();
+    try std.testing.expectEqual(@as(u8, 0), ping.value.type);
+    try std.testing.expectEqualStrings("A1", ping.value.application_id);
+
+    var evt = try discord_client.parseWebhookEvent(allocator, "{\"version\":1,\"application_id\":\"A1\",\"type\":1,\"event\":{\"type\":\"APPLICATION_AUTHORIZED\",\"timestamp\":\"2024-01-01T00:00:00Z\",\"data\":{\"user\":{\"id\":\"U\"}}}}");
+    defer evt.deinit();
+    try std.testing.expectEqual(@as(u8, 1), evt.value.type);
+    try std.testing.expectEqualStrings("APPLICATION_AUTHORIZED", evt.value.event.?.type);
 }

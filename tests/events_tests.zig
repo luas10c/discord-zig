@@ -128,6 +128,22 @@ test "new discord.js names and normalize" {
     try std.testing.expectEqual(events.Type.guild_role_delete, events.normalize(events.Events.GuildRoleDelete));
 }
 
+test "new gateway event types classify and normalize" {
+    try std.testing.expectEqual(events.Type.integration_create, events.classify("INTEGRATION_CREATE"));
+    try std.testing.expectEqual(events.Type.integration_delete, events.classify("INTEGRATION_DELETE"));
+    try std.testing.expectEqual(events.Type.integration_update, events.classify("INTEGRATION_UPDATE"));
+    try std.testing.expectEqual(events.Type.voice_channel_status_update, events.classify("VOICE_CHANNEL_STATUS_UPDATE"));
+    try std.testing.expectEqual(events.Type.voice_channel_start_time_update, events.classify("VOICE_CHANNEL_START_TIME_UPDATE"));
+    try std.testing.expectEqual(events.Type.rate_limited, events.classify("RATE_LIMITED"));
+    try std.testing.expectEqual(events.Type.soundboard_sounds, events.classify("SOUNDBOARD_SOUNDS"));
+    try std.testing.expectEqual(events.Type.channel_info, events.classify("CHANNEL_INFO"));
+    try std.testing.expectEqual(events.Type.integration_create, events.normalize(events.Events.IntegrationCreate));
+    try std.testing.expectEqual(events.Type.rate_limited, events.normalize("rateLimited"));
+    try std.testing.expectEqual(events.Type.channel_info, events.normalize(.channel_info));
+    try std.testing.expectEqualStrings("voiceChannelStatusUpdate", events.discordName(.voice_channel_status_update));
+    try std.testing.expectEqualStrings("soundboardSounds", events.discordName(.soundboard_sounds));
+}
+
 test "members chunk parses and feeds member cache" {
     const cache_mod = @import("discord-zig").cache;
     const schema = @import("discord-zig").schema;

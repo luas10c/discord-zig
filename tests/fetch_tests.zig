@@ -26,7 +26,7 @@ fn httpReadFull(io: std.Io, stream: *std.Io.net.Stream, buf: []u8) !void {
         const ready = try std.posix.poll(&pfd, 10000);
         if (ready == 0) return error.Timeout;
         var data = [_][]u8{buf[off..]};
-        const n = try io.vtable.netRead(io.userdata, stream.socket.handle, &data);
+        const n = try stream.read(io, &data);
         if (n == 0) return error.ConnectionClosed;
         off += n;
     }
@@ -72,8 +72,8 @@ fn httpServerRun(ctx: *HttpMockCtx) !void {
         const name = std.mem.trim(u8, line[0..colon], " \t");
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(name, "accept-encoding")) {
-            if (std.ascii.indexOfIgnoreCase(value, "gzip") != null) return error.ClientAdvertisedGzip;
-            if (std.ascii.indexOfIgnoreCase(value, "deflate") != null) return error.ClientAdvertisedDeflate;
+            if (std.ascii.findIgnoreCase(value, "gzip") != null) return error.ClientAdvertisedGzip;
+            if (std.ascii.findIgnoreCase(value, "deflate") != null) return error.ClientAdvertisedDeflate;
         }
     }
 
@@ -143,7 +143,7 @@ test "omits gzip accept-encoding and reads identity body" {
     const setup = try withMockServer(.identity);
     defer destroyMockServer(setup);
 
-    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/users/@me", .{setup.port});
+    const url = try allocator.print("http://127.0.0.1:{d}/users/@me", .{setup.port});
     defer allocator.free(url);
     var http = std.http.Client{ .allocator = allocator, .io = io };
     defer http.deinit();
@@ -155,7 +155,7 @@ test "omits gzip accept-encoding and reads identity body" {
 }
 
 test "multipart body shape" {
-    var mp = try fetch_mod.multipart(std.testing.allocator, "{\"content\":\"hi\"}", &.{
+    var mp = try fetch_mod.multipart(std.testing.io, std.testing.allocator, "{\"content\":\"hi\"}", &.{
         .{ .name = "files[0]", .filename = "a.txt", .content_type = "text/plain", .data = "hello" },
     });
     defer mp.deinit(std.testing.allocator);
@@ -176,7 +176,7 @@ test "forced gzip response fails loudly" {
     const setup = try withMockServer(.forced_gzip);
     defer destroyMockServer(setup);
 
-    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/users/@me", .{setup.port});
+    const url = try allocator.print("http://127.0.0.1:{d}/users/@me", .{setup.port});
     defer allocator.free(url);
     var http = std.http.Client{ .allocator = allocator, .io = io };
     defer http.deinit();
@@ -281,8 +281,79 @@ test "pruneDeadConnections removes closed connections from pool" {
 
     thread.join();
 
-    // Server closed the connection after response, so the connection in the pool is now dead
     try std.testing.expectEqual(@as(usize, 1), http.connection_pool.free_len);
     fetch_mod.pruneDeadConnections(&http.connection_pool, io);
     try std.testing.expectEqual(@as(usize, 0), http.connection_pool.free_len);
+}
+
+test "multipart boundary is random per call" {
+    const allocator = std.testing.allocator;
+    var a = try fetch_mod.multipart(std.testing.io, allocator, "{}", &.{});
+    defer a.deinit(allocator);
+    var b = try fetch_mod.multipart(std.testing.io, allocator, "{}", &.{});
+    defer b.deinit(allocator);
+    const ba = a.content_type["multipart/form-data; boundary=".len..];
+    const bb = b.content_type["multipart/form-data; boundary=".len..];
+    try std.testing.expect(!std.mem.eql(u8, ba, bb));
+}
+
+test "multipart rejects header injection in file fields" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidMultipartHeader, fetch_mod.multipart(std.testing.io, allocator, "{}", &.{
+        .{ .name = "files[0]", .filename = "a\"b.txt", .data = "x" },
+    }));
+    try std.testing.expectError(error.InvalidMultipartHeader, fetch_mod.multipart(std.testing.io, allocator, "{}", &.{
+        .{ .name = "files[0]", .filename = "a.txt", .content_type = "text/plain\r\nInjected: 1", .data = "x" },
+    }));
+    try std.testing.expectError(error.InvalidMultipartHeader, fetch_mod.multipart(std.testing.io, allocator, "{}", &.{
+        .{ .name = "files[0]\r\nInjected: 1", .filename = "a.txt", .data = "x" },
+    }));
+}
+
+test "fetch rejects CRLF in header values" {
+    const allocator = std.testing.allocator;
+    var http = std.http.Client{ .allocator = allocator, .io = std.testing.io };
+    defer http.deinit();
+    try std.testing.expectError(
+        error.InvalidHeaderValue,
+        fetch_mod.fetch(&http, allocator, .GET, "http://127.0.0.1:1/x", &.{.{ .name = "X-Audit-Log-Reason", .value = "ok\r\nInjected: 1" }}, null),
+    );
+}
+
+test "oversized content-length fails without reading body" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const MockHuge = struct {
+        fn run(server: *std.Io.net.Server, s_io: std.Io) !void {
+            var stream = try server.accept(s_io);
+            defer stream.close(s_io);
+            var line_buf: [1024]u8 = undefined;
+            var line_len: usize = 0;
+            while (true) {
+                var byte: [1]u8 = undefined;
+                try httpReadFull(s_io, &stream, &byte);
+                line_buf[line_len] = byte[0];
+                line_len += 1;
+                if (line_len >= 4 and std.mem.eql(u8, line_buf[line_len - 4 .. line_len], "\r\n\r\n")) break;
+            }
+            var wbuf: [1024]u8 = undefined;
+            var w = stream.writer(s_io, &wbuf);
+            try w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n");
+            try w.interface.flush();
+        }
+    };
+
+    var addr = std.Io.net.IpAddress{ .ip4 = .loopback(19892) };
+    var server = try std.Io.net.IpAddress.listen(&addr, io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, MockHuge.run, .{ &server, io });
+    defer thread.join();
+
+    var http = std.http.Client{ .allocator = allocator, .io = io };
+    defer http.deinit();
+    try std.testing.expectError(
+        error.ResponseTooLarge,
+        fetch_mod.fetch(&http, allocator, .GET, "http://127.0.0.1:19892/x", &.{}, null),
+    );
 }

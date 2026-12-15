@@ -24,6 +24,7 @@ pub const formatters_tests = @import("./formatters_tests.zig");
 pub const cdn_tests = @import("./cdn_tests.zig");
 pub const collector_tests = @import("./collector_tests.zig");
 pub const gateway_presence_tests = @import("./gateway_presence_tests.zig");
+pub const etf_tests = @import("./etf_tests.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -51,4 +52,5 @@ test {
     _ = cdn_tests;
     _ = collector_tests;
     _ = gateway_presence_tests;
+    _ = etf_tests;
 }

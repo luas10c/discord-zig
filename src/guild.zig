@@ -159,6 +159,11 @@ pub const Members = struct {
         return g.client.rest.getMember(g.id, user_id);
     }
 
+    pub fn add(self: *Members, user_id: []const u8, access_token: []const u8, nick: ?[]const u8, roles: []const []const u8) !?std.json.Parsed(schema.GuildMember) {
+        const g = self.guild();
+        return g.client.rest.addGuildMember(g.id, user_id, access_token, nick, roles, false, false);
+    }
+
     pub fn fetchMany(self: *Members, limit: u32, after: ?[]const u8) !std.json.Parsed([]schema.GuildMember) {
         const g = self.guild();
         return g.client.rest.listMembers(g.id, limit, after);
@@ -217,6 +222,11 @@ pub const Roles = struct {
         return g.client.rest.listRoles(g.id);
     }
 
+    pub fn fetch(self: *Roles, role_id: []const u8) !std.json.Parsed(schema.Role) {
+        const g = self.guild();
+        return g.client.rest.getRole(g.id, role_id);
+    }
+
     pub fn create(self: *Roles, name: []const u8, reason: ?[]const u8) !std.json.Parsed(schema.Role) {
         const g = self.guild();
         return g.client.rest.createRole(g.id, name, reason);
@@ -251,7 +261,7 @@ pub const GuildChannels = struct {
         if (key) |k| {
             if (g.client.cache.channels.get(k)) |cached| {
                 if (cached.guild_id) |gid| {
-                    if (std.mem.eql(u8, gid, g.id)) return channel_mod.Channel.init(g.client, id);
+                    if (std.mem.eql(u8, gid, g.id)) return channel_mod.Channel.initWithGuild(g.client, g.id, id);
                 }
             }
         }
@@ -264,7 +274,7 @@ pub const GuildChannels = struct {
         } else {
             fetched.deinit();
         }
-        return channel_mod.Channel.init(g.client, id);
+        return channel_mod.Channel.initWithGuild(g.client, g.id, id);
     }
 
     pub fn findByName(self: *GuildChannels, name: []const u8) ?channel_mod.Channel {
@@ -276,7 +286,7 @@ pub const GuildChannels = struct {
                 if (!std.mem.eql(u8, gid, g.id)) continue;
             } else continue;
             if (chan.name) |n| {
-                if (std.mem.eql(u8, n, name)) return channel_mod.Channel.init(g.client, chan.id);
+                if (std.mem.eql(u8, n, name)) return channel_mod.Channel.initWithGuild(g.client, g.id, chan.id);
             }
         }
         return null;
@@ -308,6 +318,11 @@ pub const Bans = struct {
     pub fn remove(self: *Bans, user_id: []const u8, reason: ?[]const u8) !void {
         const g = self.guild();
         return g.client.rest.unban(g.id, user_id, reason);
+    }
+
+    pub fn fetchAll(self: *Bans, limit: u32, before: ?[]const u8, after: ?[]const u8) !std.json.Parsed([]schema.BanEntry) {
+        const g = self.guild();
+        return g.client.rest.listBans(g.id, limit, before, after);
     }
 };
 

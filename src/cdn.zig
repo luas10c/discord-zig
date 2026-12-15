@@ -7,6 +7,7 @@ pub const ImageFormat = enum {
     jpg,
     jpeg,
     webp,
+    avif,
     gif,
 
     pub fn extension(self: ImageFormat) []const u8 {
@@ -21,21 +22,49 @@ pub const ImageOptions = struct {
 };
 
 fn resolveFormat(hash: []const u8, options: ImageOptions) []const u8 {
-    if (options.format) |f| {
-        return f.extension();
-    }
-    if (!options.force_static and std.mem.startsWith(u8, hash, "a_")) {
-        return "gif";
-    }
+    if (options.format) |f| return f.extension();
+    if (!options.force_static and std.mem.startsWith(u8, hash, "a_")) return "gif";
     return "png";
 }
 
-fn sizedUrl(
+fn needsAnimatedQuery(hash: []const u8, options: ImageOptions) bool {
+    if (options.force_static) return false;
+    if (!std.mem.startsWith(u8, hash, "a_")) return false;
+    const f = options.format orelse return false;
+    return f == .webp or f == .avif;
+}
+
+fn urlWithHash(
     allocator: std.mem.Allocator,
-    comptime fmt: []const u8,
-    args: anytype,
+    prefix: []const u8,
+    hash: []const u8,
+    options: ImageOptions,
 ) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}" ++ fmt, .{base_url} ++ args);
+    const ext = resolveFormat(hash, options);
+    var query_buf: [48]u8 = undefined;
+    var query_len: usize = 0;
+    if (options.size) |s| {
+        const written = try std.fmt.bufPrint(&query_buf, "?size={d}", .{s});
+        query_len = written.len;
+    }
+    if (needsAnimatedQuery(hash, options)) {
+        const suffix = if (query_len > 0) "&animated=true" else "?animated=true";
+        @memcpy(query_buf[query_len..][0..suffix.len], suffix);
+        query_len += suffix.len;
+    }
+    return allocator.print("{s}{s}/{s}.{s}{s}", .{ base_url, prefix, hash, ext, query_buf[0..query_len] });
+}
+
+fn urlWithStaticExt(
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const ext = if (options.format) |f| f.extension() else "png";
+    if (options.size) |s| {
+        return allocator.print("{s}{s}.{s}?size={d}", .{ base_url, prefix, ext, s });
+    }
+    return allocator.print("{s}{s}.{s}", .{ base_url, prefix, ext });
 }
 
 pub fn avatar(
@@ -44,18 +73,16 @@ pub fn avatar(
     avatar_hash: []const u8,
     options: ImageOptions,
 ) ![]u8 {
-    const ext = resolveFormat(avatar_hash, options);
-    if (options.size) |s| {
-        return sizedUrl(allocator, "/avatars/{s}/{s}.{s}?size={d}", .{ user_id, avatar_hash, ext, s });
-    }
-    return sizedUrl(allocator, "/avatars/{s}/{s}.{s}", .{ user_id, avatar_hash, ext });
+    const prefix = try allocator.print("/avatars/{s}", .{user_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, avatar_hash, options);
 }
 
 pub fn defaultAvatar(
     allocator: std.mem.Allocator,
     index: u32,
 ) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/embed/avatars/{d}.png", .{ base_url, index });
+    return allocator.print("{s}/embed/avatars/{d}.png", .{ base_url, index });
 }
 
 pub fn guildMemberAvatar(
@@ -65,11 +92,9 @@ pub fn guildMemberAvatar(
     avatar_hash: []const u8,
     options: ImageOptions,
 ) ![]u8 {
-    const ext = resolveFormat(avatar_hash, options);
-    if (options.size) |s| {
-        return sizedUrl(allocator, "/guilds/{s}/users/{s}/avatars/{s}.{s}?size={d}", .{ guild_id, user_id, avatar_hash, ext, s });
-    }
-    return sizedUrl(allocator, "/guilds/{s}/users/{s}/avatars/{s}.{s}", .{ guild_id, user_id, avatar_hash, ext });
+    const prefix = try allocator.print("/guilds/{s}/users/{s}/avatars", .{ guild_id, user_id });
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, avatar_hash, options);
 }
 
 pub fn banner(
@@ -78,11 +103,49 @@ pub fn banner(
     banner_hash: []const u8,
     options: ImageOptions,
 ) ![]u8 {
-    const ext = resolveFormat(banner_hash, options);
-    if (options.size) |s| {
-        return sizedUrl(allocator, "/banners/{s}/{s}.{s}?size={d}", .{ id, banner_hash, ext, s });
-    }
-    return sizedUrl(allocator, "/banners/{s}/{s}.{s}", .{ id, banner_hash, ext });
+    const prefix = try allocator.print("/banners/{s}", .{id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, banner_hash, options);
+}
+
+pub fn userBanner(
+    allocator: std.mem.Allocator,
+    user_id: []const u8,
+    banner_hash: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    return banner(allocator, user_id, banner_hash, options);
+}
+
+pub fn guildBanner(
+    allocator: std.mem.Allocator,
+    guild_id: []const u8,
+    banner_hash: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    return banner(allocator, guild_id, banner_hash, options);
+}
+
+pub fn guildMemberBanner(
+    allocator: std.mem.Allocator,
+    guild_id: []const u8,
+    user_id: []const u8,
+    banner_hash: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/guilds/{s}/users/{s}/banners", .{ guild_id, user_id });
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, banner_hash, options);
+}
+
+pub fn avatarDecoration(
+    allocator: std.mem.Allocator,
+    asset_id: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/avatar-decoration-presets/{s}", .{asset_id});
+    defer allocator.free(prefix);
+    return urlWithStaticExt(allocator, prefix, options);
 }
 
 pub fn guildIcon(
@@ -91,11 +154,9 @@ pub fn guildIcon(
     icon_hash: []const u8,
     options: ImageOptions,
 ) ![]u8 {
-    const ext = resolveFormat(icon_hash, options);
-    if (options.size) |s| {
-        return sizedUrl(allocator, "/icons/{s}/{s}.{s}?size={d}", .{ guild_id, icon_hash, ext, s });
-    }
-    return sizedUrl(allocator, "/icons/{s}/{s}.{s}", .{ guild_id, icon_hash, ext });
+    const prefix = try allocator.print("/icons/{s}", .{guild_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, icon_hash, options);
 }
 
 pub fn guildSplash(
@@ -104,11 +165,9 @@ pub fn guildSplash(
     splash_hash: []const u8,
     options: ImageOptions,
 ) ![]u8 {
-    const ext = resolveFormat(splash_hash, options);
-    if (options.size) |s| {
-        return sizedUrl(allocator, "/splashes/{s}/{s}.{s}?size={d}", .{ guild_id, splash_hash, ext, s });
-    }
-    return sizedUrl(allocator, "/splashes/{s}/{s}.{s}", .{ guild_id, splash_hash, ext });
+    const prefix = try allocator.print("/splashes/{s}", .{guild_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, splash_hash, options);
 }
 
 pub fn guildDiscoverySplash(
@@ -117,11 +176,9 @@ pub fn guildDiscoverySplash(
     splash_hash: []const u8,
     options: ImageOptions,
 ) ![]u8 {
-    const ext = resolveFormat(splash_hash, options);
-    if (options.size) |s| {
-        return sizedUrl(allocator, "/discovery-splashes/{s}/{s}.{s}?size={d}", .{ guild_id, splash_hash, ext, s });
-    }
-    return sizedUrl(allocator, "/discovery-splashes/{s}/{s}.{s}", .{ guild_id, splash_hash, ext });
+    const prefix = try allocator.print("/discovery-splashes/{s}", .{guild_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, splash_hash, options);
 }
 
 pub fn roleIcon(
@@ -130,11 +187,9 @@ pub fn roleIcon(
     icon_hash: []const u8,
     options: ImageOptions,
 ) ![]u8 {
-    const ext = resolveFormat(icon_hash, options);
-    if (options.size) |s| {
-        return sizedUrl(allocator, "/role-icons/{s}/{s}.{s}?size={d}", .{ role_id, icon_hash, ext, s });
-    }
-    return sizedUrl(allocator, "/role-icons/{s}/{s}.{s}", .{ role_id, icon_hash, ext });
+    const prefix = try allocator.print("/role-icons/{s}", .{role_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, icon_hash, options);
 }
 
 pub fn emoji(
@@ -142,11 +197,9 @@ pub fn emoji(
     emoji_id: []const u8,
     options: ImageOptions,
 ) ![]u8 {
-    const ext = if (options.format) |f| f.extension() else "png";
-    if (options.size) |s| {
-        return sizedUrl(allocator, "/emojis/{s}.{s}?size={d}", .{ emoji_id, ext, s });
-    }
-    return sizedUrl(allocator, "/emojis/{s}.{s}", .{ emoji_id, ext });
+    const prefix = try allocator.print("/emojis/{s}", .{emoji_id});
+    defer allocator.free(prefix);
+    return urlWithStaticExt(allocator, prefix, options);
 }
 
 pub fn sticker(
@@ -154,25 +207,137 @@ pub fn sticker(
     sticker_id: []const u8,
     options: ImageOptions,
 ) ![]u8 {
-    const ext = if (options.format) |f| f.extension() else "png";
-    if (options.size) |s| {
-        return sizedUrl(allocator, "/stickers/{s}.{s}?size={d}", .{ sticker_id, ext, s });
-    }
-    return sizedUrl(allocator, "/stickers/{s}.{s}", .{ sticker_id, ext });
+    const prefix = try allocator.print("/stickers/{s}", .{sticker_id});
+    defer allocator.free(prefix);
+    return urlWithStaticExt(allocator, prefix, options);
 }
 
-pub const guildBanner = banner;
+pub fn stickerGif(
+    allocator: std.mem.Allocator,
+    sticker_id: []const u8,
+) ![]u8 {
+    return allocator.print("https://media.discordapp.com/stickers/{s}.gif", .{sticker_id});
+}
+
+pub fn applicationIcon(
+    allocator: std.mem.Allocator,
+    application_id: []const u8,
+    icon_hash: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/app-icons/{s}", .{application_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, icon_hash, options);
+}
+
+pub fn applicationCover(
+    allocator: std.mem.Allocator,
+    application_id: []const u8,
+    cover_hash: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/app-icons/{s}", .{application_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, cover_hash, options);
+}
+
+pub fn applicationAsset(
+    allocator: std.mem.Allocator,
+    application_id: []const u8,
+    asset_id: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/app-assets/{s}", .{application_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, asset_id, options);
+}
+
+pub fn achievementIcon(
+    allocator: std.mem.Allocator,
+    application_id: []const u8,
+    achievement_id: []const u8,
+    icon_hash: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/app-assets/{s}/achievements/{s}/icons", .{ application_id, achievement_id });
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, icon_hash, options);
+}
+
+pub fn storePageAsset(
+    allocator: std.mem.Allocator,
+    application_id: []const u8,
+    asset_id: []const u8,
+) ![]u8 {
+    return allocator.print("{s}/app-assets/{s}/store/{s}", .{ base_url, application_id, asset_id });
+}
+
+pub fn stickerPackBanner(
+    allocator: std.mem.Allocator,
+    banner_asset_id: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/app-assets/710982414301790216/store", .{});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, banner_asset_id, options);
+}
+
+pub fn teamIcon(
+    allocator: std.mem.Allocator,
+    team_id: []const u8,
+    icon_hash: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/team-icons/{s}", .{team_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, icon_hash, options);
+}
+
+pub fn scheduledEventCover(
+    allocator: std.mem.Allocator,
+    scheduled_event_id: []const u8,
+    cover_hash: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/guild-events/{s}", .{scheduled_event_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, cover_hash, options);
+}
+
+pub fn guildTagBadge(
+    allocator: std.mem.Allocator,
+    guild_id: []const u8,
+    badge_hash: []const u8,
+    options: ImageOptions,
+) ![]u8 {
+    const prefix = try allocator.print("/guild-tag-badges/{s}", .{guild_id});
+    defer allocator.free(prefix);
+    return urlWithHash(allocator, prefix, badge_hash, options);
+}
 
 pub const CDN = struct {
     pub const avatar = @This().avatar;
     pub const defaultAvatar = @This().defaultAvatar;
     pub const guildMemberAvatar = @This().guildMemberAvatar;
     pub const banner = @This().banner;
-    pub const guildBanner = @This().banner;
+    pub const userBanner = @This().userBanner;
+    pub const guildBanner = @This().guildBanner;
+    pub const guildMemberBanner = @This().guildMemberBanner;
+    pub const avatarDecoration = @This().avatarDecoration;
     pub const guildIcon = @This().guildIcon;
     pub const guildSplash = @This().guildSplash;
     pub const guildDiscoverySplash = @This().guildDiscoverySplash;
     pub const roleIcon = @This().roleIcon;
     pub const emoji = @This().emoji;
     pub const sticker = @This().sticker;
+    pub const stickerGif = @This().stickerGif;
+    pub const applicationIcon = @This().applicationIcon;
+    pub const applicationCover = @This().applicationCover;
+    pub const applicationAsset = @This().applicationAsset;
+    pub const achievementIcon = @This().achievementIcon;
+    pub const storePageAsset = @This().storePageAsset;
+    pub const stickerPackBanner = @This().stickerPackBanner;
+    pub const teamIcon = @This().teamIcon;
+    pub const scheduledEventCover = @This().scheduledEventCover;
+    pub const guildTagBadge = @This().guildTagBadge;
 };

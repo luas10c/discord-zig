@@ -80,9 +80,9 @@ pub fn cacheWithLimits(options: anytype) Limits {
     if (info != .@"struct") {
         @compileError("cacheWithLimits expects an anonymous struct with Discord.js managers, e.g. cacheWithLimits(.{ .GuildMemberManager = 12000, .MessageManager = 50 })");
     }
-    inline for (info.@"struct".fields) |f| {
-        if (!comptime isValidManager(f.name)) {
-            @compileError("Invalid manager '" ++ f.name ++ "' in cacheWithLimits. Only Discord.js manager names are permitted: GuildMemberManager, MessageManager, GuildManager, ChannelManager, UserManager, RoleManager, ThreadManager, ThreadMemberManager, GuildEmojiManager, GuildStickerManager, GuildBanManager, GuildInviteManager, GuildScheduledEventManager, StageInstanceManager, PresenceManager, VoiceStateManager, ApplicationCommandManager, AutoModerationRuleManager, ReactionManager, ReactionUserManager");
+    inline for (info.@"struct".field_names) |field_name| {
+        if (!comptime isValidManager(field_name)) {
+            @compileError("Invalid manager '" ++ field_name ++ "' in cacheWithLimits. Only Discord.js manager names are permitted: GuildMemberManager, MessageManager, GuildManager, ChannelManager, UserManager, RoleManager, ThreadManager, ThreadMemberManager, GuildEmojiManager, GuildStickerManager, GuildBanManager, GuildInviteManager, GuildScheduledEventManager, StageInstanceManager, PresenceManager, VoiceStateManager, ApplicationCommandManager, AutoModerationRuleManager, ReactionManager, ReactionUserManager");
         }
     }
     var limits: Limits = .{};
@@ -144,12 +144,7 @@ pub fn Store(comptime K: type, comptime V: type) type {
         allocator: std.mem.Allocator,
         limit: ?usize,
         entries: std.AutoHashMapUnmanaged(K, Entry) = .empty,
-        // Lista duplamente ligada por chaves, intrusiva nos `Entry`:
-        // refresh/remove/evict em O(1). Antes, cada re-put de chave
-        // existente varria e movia memória num ArrayList `order` inteiro —
-        // O(n) por evento em stores ilimitados de guilds grandes. A ordem
-        // observável (`first`/`last`/`at`) é a mesma: inserção, com re-put
-        // movendo a chave para o fim (recência).
+
         head: ?K = null,
         tail: ?K = null,
 
@@ -309,16 +304,13 @@ pub fn Store(comptime K: type, comptime V: type) type {
         }
 
         pub fn putParsed(self: *Self, key: K, parsed: std.json.Parsed(V)) !void {
-            // Limite 0 = cache desabilitado: dispensa sem tocar no mapa.
             if (self.limit != null and self.limit.? == 0) {
                 var tmp = parsed;
                 tmp.deinit();
                 return;
             }
             var owned: ?std.json.Parsed(V) = parsed;
-            errdefer if (owned) |*p| p.deinit();
             if (self.entries.getPtr(key)) |existing| {
-                // Re-put: desliga da lista e religa no fim — O(1), sem scan.
                 self.unlink(existing);
                 existing.parsed.deinit();
                 existing.parsed = owned.?;
@@ -327,13 +319,6 @@ pub fn Store(comptime K: type, comptime V: type) type {
             } else {
                 try self.entries.put(self.allocator, key, .{ .parsed = owned.? });
                 owned = null;
-                errdefer {
-                    if (self.entries.getPtr(key)) |e| {
-                        var doomed = e.parsed;
-                        doomed.deinit();
-                    }
-                    _ = self.entries.remove(key);
-                }
                 const entry = self.entries.getPtr(key).?;
                 self.linkTail(key, entry);
             }
@@ -404,8 +389,7 @@ pub fn Store(comptime K: type, comptime V: type) type {
 
         fn enforce(self: *Self) void {
             const limit = self.limit orelse return;
-            // Evicção pela cabeça (mais antigo). `remove` é O(1) agora,
-            // então o caminho especial de evicção não é mais necessário.
+
             while (self.entries.count() > limit) {
                 const oldest = self.head orelse return;
                 _ = self.remove(oldest);
@@ -506,10 +490,6 @@ pub const Cache = struct {
         self.presences.clear();
     }
 
-    /// Indica se `update` faria algo para `t` (tipo suportado + store
-    /// habilitado). Espelha exatamente as condições do switch de `update`.
-    /// Usado pelo dispatcher para pular o parse do envelope de eventos que
-    /// nem o cache nem handlers querem.
     pub fn wantsUpdate(self: *const Cache, t: events.Type) bool {
         return switch (t) {
             .message_create, .message_update, .message_delete => !storeDisabled(self.messages.limit),
@@ -573,7 +553,10 @@ pub const Cache = struct {
                 if (storeDisabled(self.members.limit)) return;
                 const ids = memberIds(d) orelse return;
                 const parsed = try parseCached(schema.GuildMember, self.allocator, d) orelse return;
-                try self.members.putParsed(memberKey(ids.guild, ids.user), parsed);
+                var owned: ?std.json.Parsed(schema.GuildMember) = parsed;
+                defer if (owned) |*p| p.deinit();
+                try self.members.putParsed(memberKey(ids.guild, ids.user), owned.?);
+                owned = null;
             },
             .guild_member_remove => {
                 if (storeDisabled(self.members.limit)) return;
@@ -652,7 +635,7 @@ pub const Cache = struct {
                 if (storeDisabled(self.threads.limit)) return;
                 const parsed = try parseCached(schema.Channel, self.allocator, d) orelse return;
                 var owned: ?std.json.Parsed(schema.Channel) = parsed;
-                errdefer if (owned) |*p| p.deinit();
+                defer if (owned) |*p| p.deinit();
                 const id = idFromString(owned.?.value.id) orelse return;
                 try self.threads.putParsed(id, owned.?);
                 owned = null;
@@ -675,15 +658,9 @@ pub const Cache = struct {
                 for (list) |item| {
                     const parsed = try parseCached(schema.Emoji, self.allocator, item) orelse continue;
                     var owned: ?std.json.Parsed(schema.Emoji) = parsed;
-                    errdefer if (owned) |*p| p.deinit();
-                    const raw_id = owned.?.value.id orelse {
-                        owned.?.deinit();
-                        continue;
-                    };
-                    const id = idFromString(raw_id) orelse {
-                        owned.?.deinit();
-                        continue;
-                    };
+                    defer if (owned) |*p| p.deinit();
+                    const raw_id = owned.?.value.id orelse continue;
+                    const id = idFromString(raw_id) orelse continue;
                     try self.emojis.putParsed(id, owned.?);
                     owned = null;
                 }
@@ -711,9 +688,6 @@ fn storeDisabled(limit: ?usize) bool {
 }
 
 fn parseCached(comptime V: type, allocator: std.mem.Allocator, d: std.json.Value) !?std.json.Parsed(V) {
-    // alloc_always: o `Parsed` guardado no cache sobrevive ao `Value` de
-    // origem (arena do envelope do gateway, liberada ao fim do dispatch).
-    // Sem isso, os slices do cache pendurariam no buffer reutilizado.
     return std.json.parseFromValue(V, allocator, d, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,

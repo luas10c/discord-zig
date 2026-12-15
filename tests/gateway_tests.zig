@@ -59,6 +59,12 @@ test "parse gateway url" {
     try std.testing.expect(gateway.parseGatewayUrl("https://example.com/") == null);
     try std.testing.expect(gateway.parseGatewayUrl("wss://") == null);
     try std.testing.expect(gateway.parseGatewayUrl("wss://host:notaport/") == null);
+    try std.testing.expect(gateway.parseGatewayUrl("ws://gateway.discord.gg/") == null);
+    try std.testing.expect(gateway.parseGatewayUrl("ws://example.com/") == null);
+    try std.testing.expect(gateway.parseGatewayUrl("wss://gateway.discord.gg/?a=b c") == null);
+    try std.testing.expect(gateway.parseGatewayUrl("wss://gateway.discord.gg/#frag") == null);
+    try std.testing.expect(gateway.parseGatewayUrl("wss:///path") == null);
+    try std.testing.expect(gateway.parseGatewayUrl("ws://localhost:9000/") != null);
 }
 
 test "encode request guild members" {

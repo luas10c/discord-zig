@@ -14,7 +14,7 @@ fn feedWith(allocator: std.mem.Allocator, cache: *cache_mod.Cache, t: events.Typ
 }
 
 fn messageJson(allocator: std.mem.Allocator, id: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator,
+    return allocator.print(
         \\{{"id":"{s}","channel_id":"9","author":{{"id":"7","username":"u"}},"content":"hi"}}
     , .{id});
 }
@@ -48,7 +48,7 @@ test "message put and get" {
 test "fifo eviction drops oldest" {
     var c = cache_mod.Cache.init(std.testing.allocator, .{ .messages = 2 });
     defer c.deinit();
-    for ([_] []const u8{ "1", "2", "3" }) |id| {
+    for ([_][]const u8{ "1", "2", "3" }) |id| {
         const body = try messageJson(std.testing.allocator, id);
         defer std.testing.allocator.free(body);
         try feed(&c, .message_create, body);
@@ -61,7 +61,7 @@ test "fifo eviction drops oldest" {
 test "update refreshes recency" {
     var c = cache_mod.Cache.init(std.testing.allocator, .{ .messages = 2 });
     defer c.deinit();
-    for ([_] []const u8{ "1", "2" }) |id| {
+    for ([_][]const u8{ "1", "2" }) |id| {
         const body = try messageJson(std.testing.allocator, id);
         defer std.testing.allocator.free(body);
         try feed(&c, .message_create, body);
@@ -104,7 +104,7 @@ test "member add get and remove" {
 test "setLimits shrinks store" {
     var c = cache_mod.Cache.init(std.testing.allocator, .{});
     defer c.deinit();
-    for ([_] []const u8{ "1", "2", "3" }) |id| {
+    for ([_][]const u8{ "1", "2", "3" }) |id| {
         const body = try messageJson(std.testing.allocator, id);
         defer std.testing.allocator.free(body);
         try feed(&c, .message_create, body);
@@ -198,11 +198,11 @@ test "roles threads emojis update and remove" {
 }
 
 test "no leaks across put evict remove sweep clear" {
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     const allocator = gpa.allocator();
     {
         var c = cache_mod.Cache.init(allocator, .{ .messages = 2, .guild_members = 1 });
-        for ([_] []const u8{ "1", "2", "3" }) |id| {
+        for ([_][]const u8{ "1", "2", "3" }) |id| {
             const body = try messageJson(allocator, id);
             defer allocator.free(body);
             try feedWith(allocator, &c, .message_create, body);
@@ -215,7 +215,7 @@ test "no leaks across put evict remove sweep clear" {
         c.clear();
         c.deinit();
     }
-    try std.testing.expect(gpa.deinit() == .ok);
+    try std.testing.expectEqual(@as(usize, 0), gpa.deinit());
 }
 
 test "collection functional methods filter map partition every some" {
@@ -275,4 +275,17 @@ test "collection functional methods filter map partition every some" {
         }
     }.pred);
     try std.testing.expect(some_twenty);
+}
+
+test "putParsed failure leaves ownership with caller" {
+    const allocator = std.testing.allocator;
+    var failing: std.testing.FailingAllocator = .init(allocator, .{ .fail_index = 0 });
+    var store = cache_mod.Store(u64, @import("discord-zig").schema.Channel).init(failing.allocator(), 10);
+    defer store.deinit();
+
+    const parsed = try std.json.parseFromSlice(@import("discord-zig").schema.Channel, allocator, "{\"id\":\"100\",\"name\":\"general\"}", .{});
+    var owned: ?std.json.Parsed(@import("discord-zig").schema.Channel) = parsed;
+    defer if (owned) |*p| p.deinit();
+    try std.testing.expectError(error.OutOfMemory, store.putParsed(100, owned.?));
+    try std.testing.expectEqual(@as(usize, 0), store.size());
 }

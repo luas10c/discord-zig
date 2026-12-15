@@ -1,9 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const etf = @import("./etf.zig");
 const tls = std.crypto.tls;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bundle = std.crypto.Certificate.Bundle;
+
+pub const Encoding = enum { json, etf };
 
 pub const host: []const u8 = "gateway.discord.gg";
 pub const port: u16 = 443;
@@ -69,6 +72,10 @@ pub const Socket = struct {
     msg_buf: []u8,
     msg_len: usize,
     frag_opcode: ?u8,
+    compressed: bool = false,
+    infl_buf: []u8 = &.{},
+    infl_len: usize = 0,
+    encoding: Encoding = .json,
 
     pub fn deinit(self: *Socket) void {
         if (self.tls_ctx) |ctx| {
@@ -79,6 +86,7 @@ pub const Socket = struct {
         }
         self.net_stream.close(self.io);
         self.allocator.free(self.msg_buf);
+        self.allocator.free(self.infl_buf);
         self.* = undefined;
     }
 
@@ -87,9 +95,32 @@ pub const Socket = struct {
     }
 
     pub fn sendText(self: *Socket, text: []const u8) !void {
-        // writeFrame não muta mais o payload (mascara por blocos na pilha),
-        // então dá para enviar o slice do chamador sem dupe temporário.
+        if (self.encoding == .etf) {
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            const value = try std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), text, .{ .allocate = .alloc_if_needed });
+            const bytes = try etf.encode(self.allocator, value);
+            defer self.allocator.free(bytes);
+            try self.writeFrame(0x2, bytes);
+            return;
+        }
         try self.writeFrame(0x1, text);
+    }
+
+    fn finishMessage(self: *Socket, start_opcode: u8) !Message {
+        if (self.encoding == .etf) {
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            const value = try etf.decode(scratch.allocator(), self.msg_buf[0..self.msg_len]);
+            const json_text = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
+            self.allocator.free(self.msg_buf);
+            self.msg_buf = json_text;
+            self.msg_len = json_text.len;
+        }
+        return .{
+            .type = if (start_opcode == 0x2) .binary else .text,
+            .data = self.msg_buf[0..self.msg_len],
+        };
     }
 
     pub fn read(self: *Socket) !?Message {
@@ -103,17 +134,27 @@ pub const Socket = struct {
                 0x0, 0x1, 0x2 => {
                     if (h.opcode != 0 and self.frag_opcode != null) return error.ProtocolError;
                     if (h.opcode == 0 and self.frag_opcode == null) return error.ProtocolError;
+                    if (h.rsv1 and h.opcode == 0) return error.ProtocolError;
+                    if (h.rsv1 and !self.compressed) return error.ProtocolError;
                     const start = if (h.opcode == 0) self.frag_opcode.? else h.opcode;
-                    if (h.opcode != 0) self.msg_len = 0;
-                    try self.appendPayload(h);
-                    if (h.fin) {
-                        self.frag_opcode = null;
-                        return .{
-                            .type = if (start == 0x2) .binary else .text,
-                            .data = self.msg_buf[0..self.msg_len],
-                        };
+                    if (h.rsv1) {
+                        if (h.opcode != 0) self.infl_len = 0;
+                        try self.appendCompressed(h);
+                        if (h.fin) {
+                            self.frag_opcode = null;
+                            try self.inflateMessage();
+                            return try self.finishMessage(start);
+                        }
+                        self.frag_opcode = start;
+                    } else {
+                        if (h.opcode != 0) self.msg_len = 0;
+                        try self.appendPayload(h);
+                        if (h.fin) {
+                            self.frag_opcode = null;
+                            return try self.finishMessage(start);
+                        }
+                        self.frag_opcode = start;
                     }
-                    self.frag_opcode = start;
                 },
                 0x8 => {
                     self.msg_len = 0;
@@ -140,9 +181,12 @@ pub const Socket = struct {
     }
 
     pub fn done(self: *Socket, message: Message) void {
-        // O buffer de recepção cresce sob demanda até 8MB (picos de
-        // GUILD_CREATE etc). Encolhe aqui — quando ninguém mais usa `data` —
-        // para não segurar megabytes ociosos entre eventos.
+        self.infl_len = 0;
+        if (self.infl_buf.len > 262144) {
+            if (self.allocator.realloc(self.infl_buf, 8192)) |smaller| {
+                self.infl_buf = smaller;
+            } else |_| {}
+        }
         const cap = self.msg_buf.len;
         if (cap > 262144 and self.msg_len * 4 < cap) {
             const want = @max(self.msg_len * 2, 8192);
@@ -173,20 +217,29 @@ pub const Socket = struct {
     }
 
     fn pollReadable(self: *Socket) !bool {
+        return self.pollReadableMs(self.read_timeout_ms, true);
+    }
+
+    pub fn pollReadableTimeout(self: *Socket, ms: u32) !bool {
+        return self.pollReadableMs(ms, false);
+    }
+
+    fn pollReadableMs(self: *Socket, timeout_ms: u32, zero_is_ready: bool) !bool {
         if (self.tls_ctx) |ctx| {
             if (ctx.client.reader.bufferedLen() != 0) return true;
             if (hasBufferedTlsRecord(ctx.client.input)) return true;
         }
-        if (comptime builtin.os.tag == .windows) return true;
-        if (self.read_timeout_ms == 0) return true;
+        if (comptime builtin.target.os.tag == .windows) return true;
+        if (timeout_ms == 0 and zero_is_ready) return true;
         var pfd = [_]std.posix.pollfd{.{ .fd = self.net_stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ms: i32 = @intCast(@min(self.read_timeout_ms, std.math.maxInt(i32)));
+        const ms: i32 = @intCast(@min(timeout_ms, std.math.maxInt(i32)));
         const ready = try std.posix.poll(&pfd, ms);
         return ready != 0;
     }
 
     const FrameHeader = struct {
         fin: bool,
+        rsv1: bool,
         opcode: u8,
         len: u64,
         masked: bool,
@@ -202,13 +255,6 @@ pub const Socket = struct {
             var w: Io.Writer = .fixed(buf);
             while (true) {
                 const n = ctx.client.reader.stream(&w, .limited(buf.len)) catch |err| switch (err) {
-                    // `stream` colapsa falhas TLS (ex.: EOF sem close_notify
-                    // -> `TlsConnectionTruncated` interno, alerta, MAC ruim)
-                    // em `ReadFailed`; EOF limpo vem como `EndOfStream`.
-                    // Ambos são queda de transporte (LB/NAT fechando idle,
-                    // flap de rede): normaliza para `ConnectionClosed` para
-                    // o `serveForever` reconectar/resumir em vez de crashar
-                    // com `error: EndOfStream` depois de horas online.
                     error.EndOfStream, error.ReadFailed => return error.ConnectionClosed,
                     else => return err,
                 };
@@ -217,7 +263,7 @@ pub const Socket = struct {
         }
         if (!try self.pollReadable()) return error.WouldBlock;
         var data = [_][]u8{buf};
-        const n = try self.io.vtable.netRead(self.io.userdata, self.net_stream.socket.handle, &data);
+        const n = try self.net_stream.read(self.io, &data);
         if (n == 0) return error.ConnectionClosed;
         return n;
     }
@@ -238,6 +284,7 @@ pub const Socket = struct {
             return err;
         };
         const fin = hb[0] & 0x80 != 0;
+        const rsv1 = hb[0] & 0x40 != 0;
         const opcode = hb[0] & 0x0F;
         const masked = hb[1] & 0x80 != 0;
         var len: u64 = hb[1] & 0x7F;
@@ -252,10 +299,10 @@ pub const Socket = struct {
             if (len >> 63 != 0) return error.FrameTooLarge;
         }
         if (len > max_message_size) return error.FrameTooLarge;
-        if (opcode >= 0x8 and (!fin or len > 125)) return error.ProtocolError;
+        if (opcode >= 0x8 and (!fin or len > 125 or rsv1)) return error.ProtocolError;
         var mask: [4]u8 = .{ 0, 0, 0, 0 };
         if (masked) try self.readFull(&mask);
-        return .{ .fin = fin, .opcode = opcode, .len = len, .masked = masked, .mask = mask };
+        return .{ .fin = fin, .rsv1 = rsv1, .opcode = opcode, .len = len, .masked = masked, .mask = mask };
     }
 
     fn appendPayload(self: *Socket, h: FrameHeader) !void {
@@ -265,6 +312,47 @@ pub const Socket = struct {
         try self.readFull(dest);
         if (h.masked) applyMask(h.mask, dest);
         self.msg_len += n;
+    }
+
+    fn appendCompressed(self: *Socket, h: FrameHeader) !void {
+        const n: usize = @intCast(h.len);
+        if (self.infl_len + n > max_message_size) return error.FrameTooLarge;
+        try self.ensureInflCapacity(self.infl_len + n + 9);
+        const dest = self.infl_buf[self.infl_len .. self.infl_len + n];
+        try self.readFull(dest);
+        if (h.masked) applyMask(h.mask, dest);
+        self.infl_len += n;
+    }
+
+    fn ensureInflCapacity(self: *Socket, needed: usize) !void {
+        if (needed <= self.infl_buf.len) return;
+        var cap = if (self.infl_buf.len == 0) @as(usize, 8192) else self.infl_buf.len * 2;
+        while (cap < needed) cap *= 2;
+        self.infl_buf = try self.allocator.realloc(self.infl_buf, cap);
+    }
+
+    fn inflateMessage(self: *Socket) !void {
+        @memcpy(self.infl_buf[self.infl_len..][0..9], "\x00\x00\xff\xff\x01\x00\x00\xff\xff");
+        const total_in = self.infl_len + 9;
+        var reader: Io.Reader = .fixed(self.infl_buf[0..total_in]);
+        var decomp = std.compress.flate.Decompress.init(&reader, .raw, &.{});
+        var out: Io.Writer.Allocating = .init(self.allocator);
+        errdefer out.deinit();
+        var produced: usize = 0;
+        while (true) {
+            const n = decomp.reader.stream(&out.writer, .limited(64 * 1024)) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (n == 0) break;
+            produced += n;
+            if (produced > max_message_size) return error.FrameTooLarge;
+        }
+        const owned = try out.toOwnedSlice();
+        self.allocator.free(self.msg_buf);
+        self.msg_buf = owned;
+        self.msg_len = owned.len;
+        self.infl_len = 0;
     }
 
     fn ensureCapacity(self: *Socket, needed: usize) !void {
@@ -286,8 +374,7 @@ pub const Socket = struct {
         framed[1] |= 0x80;
         @memcpy(framed[header.len .. header.len + 4], &mask);
         try self.writeAll(framed[0 .. header.len + 4]);
-        // Mascara por blocos num buffer de pilha em vez de mutar o slice do
-        // chamador: elimina o dupe temporário por frame enviado.
+
         var off: usize = 0;
         var chunk: [4096]u8 = undefined;
         while (off < payload.len) {
@@ -299,22 +386,26 @@ pub const Socket = struct {
         }
     }
 
-    fn doHandshake(self: *Socket, req_path: []const u8, req_host: []const u8) !void {
+    fn doHandshake(self: *Socket, req_path: []const u8, req_host: []const u8, want_compress: bool) !void {
         var key_bin: [16]u8 = undefined;
         self.io.random(&key_bin);
         var key: [24]u8 = undefined;
         _ = std.base64.standard.Encoder.encode(&key, &key_bin);
         var req: [1024]u8 = undefined;
-        const text = try std.fmt.bufPrint(&req, "GET {s} HTTP/1.1\r\ncontent-length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: {s}\r\nHost: {s}\r\n\r\n", .{ req_path, key, req_host });
+        const text = if (want_compress)
+            try std.fmt.bufPrint(&req, "GET {s} HTTP/1.1\r\ncontent-length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: {s}\r\nsec-websocket-extensions: permessage-deflate; client_no_context_takeover\r\nHost: {s}\r\n\r\n", .{ req_path, key, req_host })
+        else
+            try std.fmt.bufPrint(&req, "GET {s} HTTP/1.1\r\ncontent-length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: {s}\r\nHost: {s}\r\n\r\n", .{ req_path, key, req_host });
         try self.writeAll(text);
+        const saved_timeout = self.read_timeout_ms;
+        self.read_timeout_ms = 100;
+        defer self.read_timeout_ms = saved_timeout;
         const timeout_ms: u32 = 10000;
         const start = Io.Timestamp.now(self.io, .real).nanoseconds;
         const deadline = start + @as(i96, timeout_ms) * std.time.ns_per_ms;
         var resp: [16384]u8 = undefined;
         var pos: usize = 0;
-        // Byte a byte de propósito: ler além do terminador "\r\n\r\n"
-        // consumiria bytes do primeiro frame (frequentemente coalescidos no
-        // mesmo segmento TCP) e os descartaria, corrompendo o stream.
+
         while (true) {
             if (pos >= resp.len) return error.ResponseTooLarge;
             var byte: [1]u8 = undefined;
@@ -329,11 +420,12 @@ pub const Socket = struct {
             resp[pos] = byte[0];
             pos += n;
             if (pos >= 4 and std.mem.eql(u8, resp[pos - 4 .. pos], "\r\n\r\n")) break;
-            // Checa o deadline a cada 64 bytes em vez de por byte.
+
             if (pos % 64 == 0 and Io.Timestamp.now(self.io, .real).nanoseconds > deadline) return error.Timeout;
         }
         if (Io.Timestamp.now(self.io, .real).nanoseconds > deadline) return error.Timeout;
         try validateHandshakeResponse(&key, resp[0..pos]);
+        self.compressed = want_compress and responseHasExtension(resp[0..pos], "permessage-deflate");
     }
 };
 
@@ -343,6 +435,8 @@ pub const Options = struct {
     path: []const u8 = path,
     tls: bool = true,
     ca: ?*CertCache = null,
+    compress: bool = true,
+    encoding: Encoding = .json,
 };
 
 pub fn connect(io: Io, allocator: Allocator) !Socket {
@@ -371,10 +465,11 @@ pub fn connectOptions(io: Io, allocator: Allocator, options: Options) !Socket {
         .msg_buf = try allocator.alloc(u8, 8192),
         .msg_len = 0,
         .frag_opcode = null,
+        .encoding = options.encoding,
     };
     errdefer allocator.free(socket.msg_buf);
 
-    try socket.doHandshake(options.path, options.host);
+    try socket.doHandshake(options.path, options.host, options.compress);
     return socket;
 }
 
@@ -430,6 +525,20 @@ pub fn applyMask(mask: [4]u8, data: []u8) void {
 
 fn applyMaskAt(mask: [4]u8, base: usize, data: []u8) void {
     for (data, 0..) |b, i| data[i] = b ^ mask[(base + i) & 3];
+}
+
+pub fn responseHasExtension(response: []const u8, extension: []const u8) bool {
+    var lines = std.mem.splitSequence(u8, response, "\r\n");
+    _ = lines.first();
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "sec-websocket-extensions")) continue;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.findIgnoreCase(value, extension) != null) return true;
+    }
+    return false;
 }
 
 pub fn validateHandshakeResponse(key: []const u8, response: []const u8) !void {

@@ -2,8 +2,15 @@ const std = @import("std");
 const gateway = @import("./gateway.zig");
 
 pub const ack_grace_ms: i64 = 10000;
+pub const min_interval_ms: u64 = 1000;
+pub const max_interval_ms: u64 = 3_600_000;
+
+fn clampInterval(interval_ms: u64) u64 {
+    return @min(@max(interval_ms, min_interval_ms), max_interval_ms);
+}
 
 pub fn firstHeartbeatDelayMs(interval_ms: u64, r: f64) u64 {
+    if (!std.math.isFinite(r)) return interval_ms / 2;
     const clamped = @min(@max(r, 0.0), 1.0);
     return @intFromFloat(@as(f64, @floatFromInt(interval_ms)) * clamped);
 }
@@ -18,9 +25,10 @@ pub const Monitor = struct {
     requested: bool = false,
 
     pub fn init(interval_ms: u64, now_ms: i64) Monitor {
+        const interval = clampInterval(interval_ms);
         return .{
-            .interval_ms = interval_ms,
-            .next_ms = now_ms + @as(i64, @intCast(firstHeartbeatDelayMs(interval_ms, 0.5))),
+            .interval_ms = interval,
+            .next_ms = now_ms + @as(i64, @intCast(firstHeartbeatDelayMs(interval, 0.5))),
         };
     }
 
@@ -29,7 +37,7 @@ pub const Monitor = struct {
     }
 
     pub fn setInterval(self: *Monitor, interval_ms: u64) void {
-        self.interval_ms = interval_ms;
+        self.interval_ms = clampInterval(interval_ms);
     }
 
     pub fn request(self: *Monitor) void {
