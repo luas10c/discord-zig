@@ -107,6 +107,10 @@ pub const Socket = struct {
         try self.writeFrame(0x1, text);
     }
 
+    pub fn sendBinary(self: *Socket, payload: []const u8) !void {
+        try self.writeFrame(0x2, payload);
+    }
+
     fn finishMessage(self: *Socket, start_opcode: u8) !Message {
         if (self.encoding == .etf) {
             var scratch = std.heap.ArenaAllocator.init(self.allocator);

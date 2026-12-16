@@ -4343,6 +4343,7 @@ pub const Client = struct {
     user_loaded: bool = false,
     shutdown_requested: std.atomic.Value(bool) = .init(false),
     encoding: websockets.Encoding = .json,
+    dave_enabled: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: anytype) Client {
         const C = @TypeOf(config);
@@ -4357,6 +4358,7 @@ pub const Client = struct {
         const shard = if (@hasField(C, "shard")) config.shard else null;
         const presence = if (@hasField(C, "presence")) config.presence else null;
         const encoding: websockets.Encoding = if (@hasField(C, "encoding")) config.encoding else .json;
+        const dave_enabled: bool = if (@hasField(C, "dave_enabled")) config.dave_enabled else false;
 
         return .{
             .allocator = allocator,
@@ -4372,6 +4374,7 @@ pub const Client = struct {
             .ca = websockets.CertCache.init(allocator),
             .presence_request = presence,
             .encoding = encoding,
+            .dave_enabled = dave_enabled,
         };
     }
 
@@ -4745,6 +4748,7 @@ pub const Client = struct {
         const session_id = vs.session_id orelse return error.VoiceNotReady;
         if (!self.user_loaded) return error.VoiceNotReady;
         var sess = voice_mod.VoiceSession.init(self.allocator, self.io);
+        sess.dave_enabled = self.dave_enabled;
         errdefer sess.deinit();
         try sess.connect(endpoint, vs.guild_id, token, session_id, self.user.id);
         return sess;
