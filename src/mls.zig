@@ -174,14 +174,30 @@ pub fn extractSecret(salt: []const u8, ikm: []const u8) [Nh]u8 {
     return HkdfSha256.extract(salt, ikm);
 }
 
+fn encodeVarintBytes(value: u64, out: *[4]u8) usize {
+    if (value < 64) {
+        out[0] = @intCast(value);
+        return 1;
+    }
+    if (value < 16384) {
+        std.mem.writeInt(u16, out[0..2], @intCast(value | 0x4000), .big);
+        return 2;
+    }
+    std.mem.writeInt(u32, out, @intCast(value | 0x80000000), .big);
+    return 4;
+}
+
 pub fn refHash(label: []const u8, value: []const u8) [Nh]u8 {
-    var aw: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
-    defer aw.deinit();
-    const w = &aw.writer;
-    writeOpaque(w, label) catch unreachable;
-    writeOpaque(w, value) catch unreachable;
+    var hasher = Sha256.init(.{});
+    var len_buf: [4]u8 = undefined;
+    var n = encodeVarintBytes(label.len, &len_buf);
+    hasher.update(len_buf[0..n]);
+    hasher.update(label);
+    n = encodeVarintBytes(value.len, &len_buf);
+    hasher.update(len_buf[0..n]);
+    hasher.update(value);
     var out: [Nh]u8 = undefined;
-    Sha256.hash(aw.writer.buffered(), &out, .{});
+    hasher.final(&out);
     return out;
 }
 
@@ -193,11 +209,9 @@ fn signContext(allocator: std.mem.Allocator, label: []const u8, content: []const
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
-    var scratch: std.Io.Writer.Allocating = .init(allocator);
-    defer scratch.deinit();
-    try scratch.writer.writeAll("MLS 1.0 ");
-    try scratch.writer.writeAll(label);
-    try writeOpaque(w, scratch.writer.buffered());
+    try writeVarint(w, label.len + 8);
+    try w.writeAll("MLS 1.0 ");
+    try w.writeAll(label);
     try writeOpaque(w, content);
     return aw.toOwnedSlice();
 }
@@ -226,11 +240,9 @@ fn encryptContext(allocator: std.mem.Allocator, label: []const u8, context: []co
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
-    var scratch: std.Io.Writer.Allocating = .init(allocator);
-    defer scratch.deinit();
-    try scratch.writer.writeAll("MLS 1.0 ");
-    try scratch.writer.writeAll(label);
-    try writeOpaque(w, scratch.writer.buffered());
+    try writeVarint(w, label.len + 8);
+    try w.writeAll("MLS 1.0 ");
+    try w.writeAll(label);
     try writeOpaque(w, context);
     return aw.toOwnedSlice();
 }
@@ -2073,6 +2085,10 @@ fn parseCommitRaw(r: *Reader) !struct { proposals_start: usize, proposals_end: u
 }
 
 pub fn parsePublicMessage(data: []const u8, start: usize) !ParsedPublicMessage {
+    return parsePublicMessageWithAllocator(std.heap.page_allocator, data, start);
+}
+
+pub fn parsePublicMessageWithAllocator(allocator: std.mem.Allocator, data: []const u8, start: usize) !ParsedPublicMessage {
     var r = Reader{ .data = data, .pos = start };
     const version = try r.readU16();
     if (version != protocol_version) return error.UnsupportedVersion;
@@ -2111,7 +2127,7 @@ pub fn parsePublicMessage(data: []const u8, start: usize) !ParsedPublicMessage {
     const auth_end = r.pos;
     var membership_tag: []const u8 = "";
     if (sender_type == 1) membership_tag = try r.readOpaque();
-    const ac_owned = try std.heap.page_allocator.alloc(u8, 2 + (auth_end - framed_start));
+    const ac_owned = try allocator.alloc(u8, 2 + (auth_end - framed_start));
     ac_owned[0] = 0;
     ac_owned[1] = 1;
     @memcpy(ac_owned[2..], data[framed_start..auth_end]);
@@ -2139,21 +2155,14 @@ pub fn proposalRefForMessage(message: []const u8) ![32]u8 {
 
 pub fn cacheProposal(state: *GroupState, message: []const u8) ![32]u8 {
     try verifyProposalMessage(state, message);
-    const parsed = try parsePublicMessage(message, 0);
-    defer std.heap.page_allocator.free(parsed.authenticated_content);
+    const parsed = try parsePublicMessageWithAllocator(state.allocator, message, 0);
     const reference = refHash("MLS 1.0 Proposal Reference", parsed.authenticated_content);
-    const duped = try state.allocator.dupe(u8, parsed.authenticated_content);
-    errdefer state.allocator.free(duped);
-    if (state.proposal_cache.get(dupe_key(reference))) |old| {
+    if (state.proposal_cache.get(reference)) |old| {
         state.allocator.free(old);
-        try state.proposal_cache.put(reference, duped);
+        try state.proposal_cache.put(reference, @constCast(parsed.authenticated_content));
     } else {
-        try state.proposal_cache.put(reference, duped);
+        try state.proposal_cache.put(reference, @constCast(parsed.authenticated_content));
     }
-    return reference;
-}
-
-fn dupe_key(reference: [32]u8) [32]u8 {
     return reference;
 }
 
@@ -2628,8 +2637,8 @@ pub fn processCommit(state: *GroupState, commit_message: []const u8) !void {
 
 pub fn processCommitWithPsks(state: *GroupState, commit_message: []const u8, external_psks: []const ExternalPsk) !void {
     const allocator = state.allocator;
-    const parsed_msg = try parsePublicMessage(commit_message, 0);
-    defer std.heap.page_allocator.free(parsed_msg.authenticated_content);
+    const parsed_msg = try parsePublicMessageWithAllocator(allocator, commit_message, 0);
+    defer allocator.free(parsed_msg.authenticated_content);
     if (parsed_msg.content_type != 3) return error.InvalidContentType;
     if (parsed_msg.epoch != state.epoch) return error.EpochMismatch;
     if (!std.mem.eql(u8, parsed_msg.group_id, state.group_id)) return error.GroupMismatch;
@@ -2926,12 +2935,12 @@ pub fn createCommitWithPsks(io: std.Io, allocator: std.mem.Allocator, state: *co
     var path_required = inputs.len == 0;
     var ac_copies = std.ArrayList([]const u8).empty;
     defer {
-        for (ac_copies.items) |ac| std.heap.page_allocator.free(@constCast(ac));
+        for (ac_copies.items) |ac| allocator.free(@constCast(ac));
         ac_copies.deinit(allocator);
     }
     for (inputs) |input| {
         try verifyProposalMessage(state, input.message);
-        const parsed_msg = try parsePublicMessage(input.message, 0);
+        const parsed_msg = try parsePublicMessageWithAllocator(allocator, input.message, 0);
         try ac_copies.append(allocator, parsed_msg.authenticated_content);
         if (parsed_msg.content_type != 2) return error.InvalidContentType;
         const resolved = try resolveProposal(allocator, parsed_msg.authenticated_content);
@@ -3369,8 +3378,8 @@ pub fn createProposal(io: std.Io, allocator: std.mem.Allocator, state: *const Gr
 
 pub fn verifyProposalMessage(state: *const GroupState, message: []const u8) !void {
     const allocator = state.allocator;
-    const parsed = try parsePublicMessage(message, 0);
-    defer std.heap.page_allocator.free(parsed.authenticated_content);
+    const parsed = try parsePublicMessageWithAllocator(allocator, message, 0);
+    defer allocator.free(parsed.authenticated_content);
     if (parsed.content_type != 2) return error.InvalidContentType;
     if (!std.mem.eql(u8, parsed.group_id, state.group_id)) return error.GroupMismatch;
     if (parsed.epoch != state.epoch) return error.EpochMismatch;

@@ -422,3 +422,7 @@ test "voice opcodes matching discord.js" {
     };
     try std.testing.expectEqualStrings("resume", name);
 }
+
+test "voice session struct stays compact with heap buffers" {
+    try std.testing.expect(@sizeOf(discord.VoiceSession) < 1024);
+}

@@ -436,9 +436,9 @@ pub const VoiceSession = struct {
     hb_started: bool = false,
     on_message: ?*const fn (op: u8, payload_json: []const u8) void = null,
     ws_closed: std.atomic.Value(bool) = .init(false),
-    send_buf: [2048]u8 = undefined,
-    recv_buf: [2048]u8 = undefined,
-    dave_tmp: [4096]u8 = undefined,
+    send_buf: []u8 = &.{},
+    recv_buf: []u8 = &.{},
+    dave_tmp: []u8 = &.{},
     use_tls: bool = true,
     dave_enabled: bool = false,
     dave_protocol_version: u32 = 0,
@@ -1077,6 +1077,9 @@ pub const VoiceSession = struct {
             self.ws = null;
         }
         self.ws_closed.store(false, .release);
+        if (self.send_buf.len == 0) self.send_buf = try self.allocator.alloc(u8, 2048);
+        if (self.recv_buf.len == 0) self.recv_buf = try self.allocator.alloc(u8, 2048);
+        if (self.dave_tmp.len == 0) self.dave_tmp = try self.allocator.alloc(u8, 4096);
         try self.setOwned(&self.endpoint, endpoint);
         try self.setOwned(&self.server_id, server_id);
         try self.setOwned(&self.token, token);
@@ -1145,7 +1148,7 @@ pub const VoiceSession = struct {
         const dest = self.udp_addr orelse return error.NotConnected;
         const packet = createIpDiscoveryPacket(self.ssrc);
         try udp.send(self.io, &dest, &packet);
-        const msg = udp.receiveTimeout(self.io, &self.recv_buf, .{
+        const msg = udp.receiveTimeout(self.io, self.recv_buf, .{
             .duration = .{
                 .raw = .{ .nanoseconds = @as(i96, 5) * std.time.ns_per_s },
                 .clock = .awake,
@@ -1232,7 +1235,7 @@ pub const VoiceSession = struct {
     pub fn receiveAudio(self: *VoiceSession, out: []u8) !?[]u8 {
         if (!self.udp_ready) return error.NotConnected;
         var udp = self.udp orelse return error.NotConnected;
-        const msg = udp.receiveTimeout(self.io, &self.recv_buf, .{
+        const msg = udp.receiveTimeout(self.io, self.recv_buf, .{
             .duration = .{
                 .raw = .{ .nanoseconds = @as(i96, 1) * std.time.ns_per_ms },
                 .clock = .awake,
@@ -1242,7 +1245,7 @@ pub const VoiceSession = struct {
             else => return err,
         };
         if (self.daveActive()) {
-            const transport_pt = VoiceEncryptor.decryptPacketBuf(msg.data, self.secret_key, &self.dave_tmp) catch {
+            const transport_pt = VoiceEncryptor.decryptPacketBuf(msg.data, self.secret_key, self.dave_tmp) catch {
                 self.dropped_packets += 1;
                 return null;
             };
@@ -1285,6 +1288,18 @@ pub const VoiceSession = struct {
         if (self.hb_started) {
             self.hb_group.cancel(self.io);
             self.hb_started = false;
+        }
+        if (self.send_buf.len > 0) {
+            self.allocator.free(self.send_buf);
+            self.send_buf = &.{};
+        }
+        if (self.recv_buf.len > 0) {
+            self.allocator.free(self.recv_buf);
+            self.recv_buf = &.{};
+        }
+        if (self.dave_tmp.len > 0) {
+            self.allocator.free(self.dave_tmp);
+            self.dave_tmp = &.{};
         }
         if (self.udp) |udp| {
             udp.close(self.io);

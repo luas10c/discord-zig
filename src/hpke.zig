@@ -39,21 +39,40 @@ fn hpkeSuiteId() [10]u8 {
 }
 
 fn labeledExtract(salt: []const u8, label: []const u8, ikm: []const u8, suite_id: []const u8) [Nh]u8 {
-    var labeled_ikm: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
-    defer labeled_ikm.deinit();
-    labeled_ikm.writer.writeAll("HPKE-v1") catch unreachable;
-    labeled_ikm.writer.writeAll(suite_id) catch unreachable;
-    labeled_ikm.writer.writeAll(label) catch unreachable;
-    labeled_ikm.writer.writeAll(ikm) catch unreachable;
-    return HkdfSha256.extract(salt, labeled_ikm.writer.buffered());
+    var hmac = HkdfSha256.extractInit(salt);
+    hmac.update("HPKE-v1");
+    hmac.update(suite_id);
+    hmac.update(label);
+    hmac.update(ikm);
+    var out: [Nh]u8 = undefined;
+    hmac.final(&out);
+    return out;
 }
 
 fn labeledExpand(prk: [Nh]u8, label: []const u8, info: []const u8, out: []u8, suite_id: []const u8) void {
-    var labeled_info: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
-    defer labeled_info.deinit();
     var len_buf: [2]u8 = undefined;
     std.mem.writeInt(u16, &len_buf, @intCast(out.len), .big);
-    labeled_info.writer.writeAll(&len_buf) catch unreachable;
+    var stack_buf: [1024]u8 = undefined;
+    var fixed: std.Io.Writer = .fixed(&stack_buf);
+    const w = &fixed;
+    w.writeAll(&len_buf) catch {
+        labeledExpandAllocating(prk, label, info, out, suite_id, &len_buf);
+        return;
+    };
+    w.writeAll("HPKE-v1") catch unreachable;
+    w.writeAll(suite_id) catch unreachable;
+    w.writeAll(label) catch unreachable;
+    w.writeAll(info) catch {
+        labeledExpandAllocating(prk, label, info, out, suite_id, &len_buf);
+        return;
+    };
+    HkdfSha256.expand(out, fixed.buffered(), prk);
+}
+
+fn labeledExpandAllocating(prk: [Nh]u8, label: []const u8, info: []const u8, out: []u8, suite_id: []const u8, len_buf: *const [2]u8) void {
+    var labeled_info: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer labeled_info.deinit();
+    labeled_info.writer.writeAll(len_buf) catch unreachable;
     labeled_info.writer.writeAll("HPKE-v1") catch unreachable;
     labeled_info.writer.writeAll(suite_id) catch unreachable;
     labeled_info.writer.writeAll(label) catch unreachable;
