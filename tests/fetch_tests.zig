@@ -357,3 +357,59 @@ test "oversized content-length fails without reading body" {
         fetch_mod.fetch(&http, allocator, .GET, "http://127.0.0.1:19892/x", &.{}, null),
     );
 }
+
+const ZeroIntermittentReader = struct {
+    reader: std.Io.Reader,
+    data: []const u8,
+    pos: usize = 0,
+    zeros_left: usize = 3,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ZeroIntermittentReader = @fieldParentPtr("reader", r);
+        if (self.zeros_left > 0) {
+            self.zeros_left -= 1;
+            return 0;
+        }
+        if (self.pos >= self.data.len) return error.EndOfStream;
+        const max_n = limit.toInt() orelse self.data.len;
+        const n = @min(@min(max_n, 1024), self.data.len - self.pos);
+        try w.writeAll(self.data[self.pos .. self.pos + n]);
+        self.pos += n;
+        if (self.pos < self.data.len) self.zeros_left = 2;
+        return n;
+    }
+
+    fn init(data: []const u8) ZeroIntermittentReader {
+        return .{
+            .reader = .{
+                .vtable = &.{ .stream = stream },
+                .buffer = &.{},
+                .seek = 0,
+                .end = 0,
+            },
+            .data = data,
+        };
+    }
+};
+
+test "readBodyAll does not stop at zero-length stream results" {
+    const allocator = std.testing.allocator;
+    var payload_buf: [3470]u8 = undefined;
+    for (&payload_buf, 0..) |*byte, i| byte.* = @intCast(i % 251);
+
+    var with_length = ZeroIntermittentReader.init(&payload_buf);
+    const body = try fetch_mod.readBodyAll(allocator, &with_length.reader, payload_buf.len);
+    defer allocator.free(body);
+    try std.testing.expectEqualSlices(u8, &payload_buf, body);
+
+    var chunked = ZeroIntermittentReader.init(&payload_buf);
+    const chunked_body = try fetch_mod.readBodyAll(allocator, &chunked.reader, null);
+    defer allocator.free(chunked_body);
+    try std.testing.expectEqualSlices(u8, &payload_buf, chunked_body);
+}
+
+test "readBodyAll rejects truncated body against content-length" {
+    const allocator = std.testing.allocator;
+    var fake = ZeroIntermittentReader.init("short body");
+    try std.testing.expectError(error.IncompleteResponse, fetch_mod.readBodyAll(allocator, &fake.reader, 999));
+}

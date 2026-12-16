@@ -133,6 +133,26 @@ fn configureSocket(fd: std.posix.fd_t) void {
     _ = std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, &std.mem.toBytes(timeout)) catch {};
 }
 
+pub fn readBodyAll(allocator: std.mem.Allocator, reader: *std.Io.Reader, content_length: ?u64) ![]u8 {
+    if (content_length) |cl| {
+        if (cl > max_response_body_bytes) return error.ResponseTooLarge;
+    }
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    if (content_length) |cl| {
+        list.ensureTotalCapacity(allocator, @intCast(cl)) catch {};
+    }
+    reader.appendRemaining(allocator, &list, .limited(max_response_body_bytes + 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.ResponseTooLarge,
+        else => return err,
+    };
+    if (list.items.len > max_response_body_bytes) return error.ResponseTooLarge;
+    if (content_length) |cl| {
+        if (list.items.len != cl) return error.IncompleteResponse;
+    }
+    return list.toOwnedSlice(allocator);
+}
+
 pub fn fetch(
     http: *std.http.Client,
     allocator: std.mem.Allocator,
@@ -179,23 +199,8 @@ pub fn fetch(
             if (cl > max_response_body_bytes) return error.ResponseTooLarge;
         }
         var transfer_buffer: [8192]u8 = undefined;
-        var reader = head.reader(&transfer_buffer);
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        errdefer out.deinit();
-        if (head.head.content_length) |cl| {
-            out.ensureTotalCapacity(@min(std.math.cast(usize, cl) orelse 0, max_response_body_bytes)) catch {};
-        }
-        var total: usize = 0;
-        while (true) {
-            const n = reader.stream(&out.writer, .limited(64 * 1024)) catch |err| switch (err) {
-                error.EndOfStream => break,
-                else => return err,
-            };
-            if (n == 0) break;
-            total += n;
-            if (total > max_response_body_bytes) return error.ResponseTooLarge;
-        }
-        body = try out.toOwnedSlice();
+        const reader = head.reader(&transfer_buffer);
+        body = try readBodyAll(allocator, reader, head.head.content_length);
     } else {
         req.reader.state = .ready;
         body = try allocator.alloc(u8, 0);

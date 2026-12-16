@@ -340,19 +340,10 @@ pub const Socket = struct {
         const total_in = self.infl_len + 9;
         var reader: Io.Reader = .fixed(self.infl_buf[0..total_in]);
         var decomp = std.compress.flate.Decompress.init(&reader, .raw, &.{});
-        var out: Io.Writer.Allocating = .init(self.allocator);
-        errdefer out.deinit();
-        var produced: usize = 0;
-        while (true) {
-            const n = decomp.reader.stream(&out.writer, .limited(64 * 1024)) catch |err| switch (err) {
-                error.EndOfStream => break,
-                else => return err,
-            };
-            if (n == 0) break;
-            produced += n;
-            if (produced > max_message_size) return error.FrameTooLarge;
-        }
-        const owned = try out.toOwnedSlice();
+        const owned = decomp.reader.allocRemaining(self.allocator, .limited(max_message_size)) catch |err| switch (err) {
+            error.StreamTooLong => return error.FrameTooLarge,
+            else => return err,
+        };
         self.allocator.free(self.msg_buf);
         self.msg_buf = owned;
         self.msg_len = owned.len;
