@@ -76,3 +76,20 @@ test "encode request guild members" {
     defer std.testing.allocator.free(query);
     try std.testing.expectEqualStrings("{\"op\":8,\"d\":{\"guild_id\":\"10\",\"query\":\"ab\",\"limit\":5}}", query);
 }
+
+test "scanEnvelopeHead skips payload without heap allocation" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    const alloc = failing.allocator();
+
+    const dispatch = try gateway.scanEnvelopeHead(alloc, "{\"d\":{\"nested\":[1,2,{\"x\":\"y\"}]},\"op\":0,\"s\":99,\"t\":\"VOICE_STATE_UPDATE\"}");
+    try std.testing.expectEqual(@as(u8, 0), dispatch.op);
+    try std.testing.expectEqual(@as(?i64, 99), dispatch.s);
+    try std.testing.expectEqualStrings("VOICE_STATE_UPDATE", dispatch.t.?);
+
+    const hb_ack = try gateway.scanEnvelopeHead(alloc, "{\"op\":11,\"d\":null,\"s\":null,\"t\":null}");
+    try std.testing.expectEqual(@as(u8, 11), hb_ack.op);
+    try std.testing.expect(hb_ack.s == null);
+    try std.testing.expect(hb_ack.t == null);
+
+    try std.testing.expectError(error.MissingField, gateway.scanEnvelopeHead(alloc, "{\"s\":1,\"t\":\"READY\"}"));
+}

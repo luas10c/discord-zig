@@ -78,6 +78,63 @@ pub fn decodeHead(allocator: std.mem.Allocator, text: []const u8) !std.json.Pars
     return std.json.parseFromSlice(EnvelopeHead, allocator, text, .{ .ignore_unknown_fields = true });
 }
 
+/// Zero-allocation fast-path envelope header scanner.
+/// Slices `t` directly from `text`; caller must keep `text` alive while using `t`.
+/// Falls back with an error on escaped strings or malformed tokens.
+pub fn scanEnvelopeHead(allocator: std.mem.Allocator, text: []const u8) !EnvelopeHead {
+    var stack_buf: [256]u8 = undefined;
+    var stack_fallback = std.heap.BufferFirstAllocator.init(&stack_buf, allocator);
+    var scanner = std.json.Scanner.initCompleteInput(stack_fallback.allocator(), text);
+    defer scanner.deinit();
+
+    switch (try scanner.next()) {
+        .object_begin => {},
+        else => return error.UnexpectedToken,
+    }
+
+    var op: ?u8 = null;
+    var s: ?i64 = null;
+    var t: ?[]const u8 = null;
+
+    while (true) {
+        const key_tok = try scanner.next();
+        const key = switch (key_tok) {
+            .object_end => break,
+            .string => |str| str,
+            else => return error.UnexpectedToken,
+        };
+        if (std.mem.eql(u8, key, "op")) {
+            const val_tok = try scanner.next();
+            op = switch (val_tok) {
+                .number => |n| std.fmt.parseInt(u8, n, 10) catch return error.InvalidNumber,
+                else => return error.UnexpectedToken,
+            };
+        } else if (std.mem.eql(u8, key, "s")) {
+            const val_tok = try scanner.next();
+            s = switch (val_tok) {
+                .null => null,
+                .number => |n| std.fmt.parseInt(i64, n, 10) catch return error.InvalidNumber,
+                else => return error.UnexpectedToken,
+            };
+        } else if (std.mem.eql(u8, key, "t")) {
+            const val_tok = try scanner.next();
+            t = switch (val_tok) {
+                .null => null,
+                .string => |str| str,
+                else => return error.UnexpectedToken,
+            };
+        } else {
+            try scanner.skipValue();
+        }
+    }
+
+    return .{
+        .op = op orelse return error.MissingField,
+        .s = s,
+        .t = t,
+    };
+}
+
 pub fn encodeHeartbeat(allocator: std.mem.Allocator, seq: ?i64) ![]u8 {
     if (seq) |s| {
         return allocator.print("{{\"op\":1,\"d\":{d}}}", .{s});
