@@ -492,10 +492,14 @@ pub const Cache = struct {
 
     pub fn wantsUpdate(self: *const Cache, t: events.Type) bool {
         return switch (t) {
-            .message_create, .message_update, .message_delete => !storeDisabled(self.messages.limit),
+            .message_create, .message_update => !storeDisabled(self.messages.limit) or !storeDisabled(self.users.limit),
+            .message_delete => !storeDisabled(self.messages.limit),
             .channel_create, .channel_update, .channel_delete => !storeDisabled(self.channels.limit),
-            .guild_create, .guild_update, .guild_delete => !storeDisabled(self.guilds.limit),
-            .guild_member_add, .guild_member_update, .guild_member_remove, .guild_members_chunk => !storeDisabled(self.members.limit),
+            .guild_create => !storeDisabled(self.guilds.limit) or !storeDisabled(self.members.limit) or !storeDisabled(self.users.limit),
+            .guild_update, .guild_delete => !storeDisabled(self.guilds.limit),
+            .guild_member_add, .guild_member_update, .guild_members_chunk => !storeDisabled(self.members.limit) or !storeDisabled(self.users.limit),
+            .guild_member_remove => !storeDisabled(self.members.limit),
+            .voice_state_update => !storeDisabled(self.members.limit) or !storeDisabled(self.users.limit),
             .user_update => !storeDisabled(self.users.limit),
             .presence_update => !storeDisabled(self.presences.limit),
             .guild_role_create, .guild_role_update, .guild_role_delete => !storeDisabled(self.roles.limit),
@@ -505,9 +509,46 @@ pub const Cache = struct {
         };
     }
 
+    fn cacheUserValue(self: *Cache, user_val: std.json.Value) !void {
+        if (storeDisabled(self.users.limit)) return;
+        const parsed = try parseCached(schema.User, self.allocator, user_val) orelse return;
+        var owned: ?std.json.Parsed(schema.User) = parsed;
+        defer if (owned) |*p| p.deinit();
+        const id = idFromString(owned.?.value.id) orelse return;
+        try self.users.putParsed(id, owned.?);
+        owned = null;
+    }
+
+    fn cacheMemberAndUser(self: *Cache, guild_id: u64, member_val: std.json.Value) !void {
+        const member_obj = switch (member_val) {
+            .object => |o| o,
+            else => return,
+        };
+        const user_val = member_obj.get("user") orelse return;
+        if (!storeDisabled(self.users.limit)) {
+            try self.cacheUserValue(user_val);
+        }
+        if (!storeDisabled(self.members.limit)) {
+            const parsed = try parseCached(schema.GuildMember, self.allocator, member_val) orelse return;
+            var owned: ?std.json.Parsed(schema.GuildMember) = parsed;
+            defer if (owned) |*p| p.deinit();
+            const user = owned.?.value.user orelse return;
+            const user_id = idFromString(user.id) orelse return;
+            try self.members.putParsed(memberKey(guild_id, user_id), owned.?);
+            owned = null;
+        }
+    }
+
     pub fn update(self: *Cache, t: events.Type, d: std.json.Value) !void {
         switch (t) {
             .message_create, .message_update => {
+                if (!storeDisabled(self.users.limit)) {
+                    if (d == .object) {
+                        if (d.object.get("author")) |author_val| {
+                            try self.cacheUserValue(author_val);
+                        }
+                    }
+                }
                 if (storeDisabled(self.messages.limit)) return;
                 const parsed = try parseCached(schema.Message, self.allocator, d) orelse return;
                 var owned: ?std.json.Parsed(schema.Message) = parsed;
@@ -535,7 +576,33 @@ pub const Cache = struct {
                 const id = idOf(d) orelse return;
                 _ = self.channels.remove(id);
             },
-            .guild_create, .guild_update => {
+            .guild_create => {
+                if (!storeDisabled(self.guilds.limit)) {
+                    if (try parseCached(schema.Guild, self.allocator, d)) |parsed| {
+                        var owned: ?std.json.Parsed(schema.Guild) = parsed;
+                        defer if (owned) |*p| p.deinit();
+                        if (idFromString(owned.?.value.id)) |id| {
+                            try self.guilds.putParsed(id, owned.?);
+                            owned = null;
+                        }
+                    }
+                }
+                if (!storeDisabled(self.members.limit) or !storeDisabled(self.users.limit)) {
+                    const guild_id = idOf(d) orelse return;
+                    const obj = switch (d) {
+                        .object => |o| o,
+                        else => return,
+                    };
+                    if (obj.get("members")) |members_field| {
+                        if (members_field == .array) {
+                            for (members_field.array.items) |item| {
+                                try self.cacheMemberAndUser(guild_id, item);
+                            }
+                        }
+                    }
+                }
+            },
+            .guild_update => {
                 if (storeDisabled(self.guilds.limit)) return;
                 const parsed = try parseCached(schema.Guild, self.allocator, d) orelse return;
                 var owned: ?std.json.Parsed(schema.Guild) = parsed;
@@ -550,13 +617,9 @@ pub const Cache = struct {
                 _ = self.guilds.remove(id);
             },
             .guild_member_add, .guild_member_update => {
-                if (storeDisabled(self.members.limit)) return;
+                if (storeDisabled(self.members.limit) and storeDisabled(self.users.limit)) return;
                 const ids = memberIds(d) orelse return;
-                const parsed = try parseCached(schema.GuildMember, self.allocator, d) orelse return;
-                var owned: ?std.json.Parsed(schema.GuildMember) = parsed;
-                defer if (owned) |*p| p.deinit();
-                try self.members.putParsed(memberKey(ids.guild, ids.user), owned.?);
-                owned = null;
+                try self.cacheMemberAndUser(ids.guild, d);
             },
             .guild_member_remove => {
                 if (storeDisabled(self.members.limit)) return;
@@ -567,7 +630,7 @@ pub const Cache = struct {
                 _ = self.members.remove(memberKey(guild, user));
             },
             .guild_members_chunk => {
-                if (storeDisabled(self.members.limit)) return;
+                if (storeDisabled(self.members.limit) and storeDisabled(self.users.limit)) return;
                 const obj = switch (d) {
                     .object => |o| o,
                     else => return,
@@ -575,6 +638,7 @@ pub const Cache = struct {
                 const guild_field = obj.get("guild_id") orelse return;
                 const guild_id = switch (guild_field) {
                     .string => |s| idFromString(s) orelse return,
+                    .number_string => |s| idFromString(s) orelse return,
                     else => return,
                 };
                 const members_field = obj.get("members") orelse return;
@@ -583,18 +647,23 @@ pub const Cache = struct {
                     else => return,
                 };
                 for (items) |item| {
-                    const parsed = try parseCached(schema.GuildMember, self.allocator, item) orelse continue;
-                    var owned: ?std.json.Parsed(schema.GuildMember) = parsed;
-                    defer if (owned) |*p| p.deinit();
-                    const user = owned.?.value.user orelse {
-                        continue;
-                    };
-                    const user_id = idFromString(user.id) orelse {
-                        continue;
-                    };
-                    try self.members.putParsed(memberKey(guild_id, user_id), owned.?);
-                    owned = null;
+                    try self.cacheMemberAndUser(guild_id, item);
                 }
+            },
+            .voice_state_update => {
+                if (storeDisabled(self.members.limit) and storeDisabled(self.users.limit)) return;
+                const obj = switch (d) {
+                    .object => |o| o,
+                    else => return,
+                };
+                const guild_field = obj.get("guild_id") orelse return;
+                const guild_id = switch (guild_field) {
+                    .string => |s| idFromString(s) orelse return,
+                    .number_string => |s| idFromString(s) orelse return,
+                    else => return,
+                };
+                const member_field = obj.get("member") orelse return;
+                try self.cacheMemberAndUser(guild_id, member_field);
             },
             .user_update => {
                 if (storeDisabled(self.users.limit)) return;

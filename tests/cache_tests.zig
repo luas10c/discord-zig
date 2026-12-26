@@ -289,3 +289,94 @@ test "putParsed failure leaves ownership with caller" {
     try std.testing.expectError(error.OutOfMemory, store.putParsed(100, owned.?));
     try std.testing.expectEqual(@as(usize, 0), store.size());
 }
+
+test "voice_state_update populates members and users" {
+    var c = cache_mod.Cache.init(std.testing.allocator, .{});
+    defer c.deinit();
+    try std.testing.expect(c.wantsUpdate(.voice_state_update));
+    try feed(&c, .voice_state_update,
+        \\{"guild_id":"10","user_id":"20","channel_id":"30","session_id":"s","member":{"user":{"id":"20","username":"alice"},"nick":"ali"}}
+    );
+    const member = c.members.get(cache_mod.memberKey(10, 20)) orelse return error.MissingEntry;
+    try std.testing.expectEqualStrings("ali", member.nick.?);
+    const user = c.users.get(20) orelse return error.MissingEntry;
+    try std.testing.expectEqualStrings("alice", user.username);
+}
+
+test "voice_state_update wantsUpdate respects limits" {
+    var c_off = cache_mod.Cache.init(std.testing.allocator, .{ .guild_members = 0, .users = 0 });
+    defer c_off.deinit();
+    try std.testing.expect(!c_off.wantsUpdate(.voice_state_update));
+
+    var c_users = cache_mod.Cache.init(std.testing.allocator, .{ .guild_members = 0, .users = 10 });
+    defer c_users.deinit();
+    try std.testing.expect(c_users.wantsUpdate(.voice_state_update));
+
+    var c_members = cache_mod.Cache.init(std.testing.allocator, .{ .guild_members = 10, .users = 0 });
+    defer c_members.deinit();
+    try std.testing.expect(c_members.wantsUpdate(.voice_state_update));
+}
+
+test "member events and guild_create populate users and members" {
+    var c = cache_mod.Cache.init(std.testing.allocator, .{});
+    defer c.deinit();
+
+    try feed(&c, .guild_member_add, "{\"guild_id\":\"1\",\"user\":{\"id\":\"2\",\"username\":\"bob\"},\"nick\":\"b\"}");
+    try std.testing.expectEqualStrings("bob", c.users.get(2).?.username);
+
+    try feed(&c, .guild_member_update, "{\"guild_id\":\"1\",\"user\":{\"id\":\"2\",\"username\":\"bobby\"},\"nick\":\"b2\"}");
+    try std.testing.expectEqualStrings("bobby", c.users.get(2).?.username);
+
+    try feed(&c, .guild_members_chunk,
+        \\{"guild_id":"1","members":[{"user":{"id":"3","username":"carol"}}]}
+    );
+    try std.testing.expect(c.members.get(cache_mod.memberKey(1, 3)) != null);
+    try std.testing.expectEqualStrings("carol", c.users.get(3).?.username);
+
+    var c_no_guilds = cache_mod.Cache.init(std.testing.allocator, .{ .guilds = 0 });
+    defer c_no_guilds.deinit();
+    try std.testing.expect(c_no_guilds.wantsUpdate(.guild_create));
+    try feed(&c_no_guilds, .guild_create,
+        \\{"id":"99","name":"g","members":[{"user":{"id":"4","username":"dave"},"nick":"d"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 0), c_no_guilds.counts().guilds);
+    try std.testing.expect(c_no_guilds.members.get(cache_mod.memberKey(99, 4)) != null);
+    try std.testing.expectEqualStrings("dave", c_no_guilds.users.get(4).?.username);
+}
+
+test "VoiceState schema preserves member" {
+    const schema = @import("discord-zig").schema;
+    const json =
+        \\{"guild_id":"10","user_id":"20","channel_id":"30","session_id":"s","member":{"user":{"id":"20","username":"eve"},"nick":"e"}}
+    ;
+    var parsed = try schema.parse(schema.VoiceState, std.testing.allocator, json);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.member != null);
+    try std.testing.expectEqualStrings("e", parsed.value.member.?.nick.?);
+    try std.testing.expectEqualStrings("eve", parsed.value.member.?.user.?.username);
+}
+
+test "message_create and message_update populate users even when messages disabled" {
+    var c = cache_mod.Cache.init(std.testing.allocator, .{ .messages = 0 });
+    defer c.deinit();
+    try std.testing.expect(c.wantsUpdate(.message_create));
+    try std.testing.expect(c.wantsUpdate(.message_update));
+    try std.testing.expect(!c.wantsUpdate(.message_delete));
+    try feed(&c, .message_create, "{\"id\":\"1\",\"channel_id\":\"9\",\"author\":{\"id\":\"50\",\"username\":\"frank\"},\"content\":\"hi\"}");
+    try std.testing.expectEqual(@as(usize, 0), c.counts().messages);
+    try std.testing.expectEqualStrings("frank", c.users.get(50).?.username);
+    try feed(&c, .message_update, "{\"id\":\"1\",\"channel_id\":\"9\",\"author\":{\"id\":\"50\",\"username\":\"frank2\"},\"content\":\"hi2\"}");
+    try std.testing.expectEqualStrings("frank2", c.users.get(50).?.username);
+}
+
+test "guild_create caches members and users even if guild parse fails" {
+    var c = cache_mod.Cache.init(std.testing.allocator, .{});
+    defer c.deinit();
+    // Invalid type for guild `name` forces schema.Guild parse to return null
+    try feed(&c, .guild_create,
+        \\{"id":"77","name":123,"members":[{"user":{"id":"88","username":"grace"},"nick":"g"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 0), c.counts().guilds);
+    try std.testing.expect(c.members.get(cache_mod.memberKey(77, 88)) != null);
+    try std.testing.expectEqualStrings("grace", c.users.get(88).?.username);
+}
