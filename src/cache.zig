@@ -525,6 +525,7 @@ pub const Cache = struct {
             else => return,
         };
         const user_val = member_obj.get("user") orelse return;
+        if (idOf(user_val) == null) return;
         if (!storeDisabled(self.users.limit)) {
             try self.cacheUserValue(user_val);
         }

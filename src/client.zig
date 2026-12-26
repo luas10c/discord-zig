@@ -4990,19 +4990,36 @@ pub const Client = struct {
     fn handleEnvelope(self: *Client, text: []const u8) !void {
         const s = &self.session;
 
-        var head = try gateway.decodeHead(self.allocator, text);
-        defer head.deinit();
-        const op = gateway.Op.fromInt(head.value.op);
+        const head = gateway.scanEnvelopeHead(self.allocator, text) catch {
+            var parsed_head = try gateway.decodeHead(self.allocator, text);
+            defer parsed_head.deinit();
+            const op_fb = gateway.Op.fromInt(parsed_head.value.op);
+            if (op_fb == .Dispatch) {
+                s.trackDispatch(parsed_head.value.s);
+                const t_fb = events.classify(parsed_head.value.t);
+                if (!self.eventWanted(t_fb)) return;
+                var env = try gateway.decode(self.allocator, text);
+                defer env.deinit();
+                try self.dispatchValue(t_fb, env.value.d);
+                return;
+            }
+            return self.handleControlEnvelope(op_fb, text);
+        };
+        const op = gateway.Op.fromInt(head.op);
         if (op == .Dispatch) {
-            s.trackDispatch(head.value.s);
-            const t = events.classify(head.value.t);
+            s.trackDispatch(head.s);
+            const t = events.classify(head.t);
             if (!self.eventWanted(t)) return;
             var env = try gateway.decode(self.allocator, text);
             defer env.deinit();
             try self.dispatchValue(t, env.value.d);
             return;
         }
+        return self.handleControlEnvelope(op, text);
+    }
 
+    fn handleControlEnvelope(self: *Client, op: gateway.Op, text: []const u8) !void {
+        const s = &self.session;
         var env = try gateway.decode(self.allocator, text);
         defer env.deinit();
         switch (op) {
@@ -5079,6 +5096,7 @@ pub const Client = struct {
 
     pub fn createMessageComponentCollector(self: *Client, options: collector_mod.InteractionCollectorOptions) !*collector_mod.InteractionCollector {
         const col = try self.allocator.create(collector_mod.InteractionCollector);
+        errdefer self.allocator.destroy(col);
         col.* = collector_mod.InteractionCollector.init(self.allocator, options, util.nowMs(self.io));
         try self.collectors.append(self.allocator, col);
         return col;
@@ -5086,6 +5104,7 @@ pub const Client = struct {
 
     pub fn createMessageCollector(self: *Client, options: collector_mod.MessageCollectorOptions) !*collector_mod.MessageCollector {
         const col = try self.allocator.create(collector_mod.MessageCollector);
+        errdefer self.allocator.destroy(col);
         col.* = collector_mod.MessageCollector.init(self.allocator, options, util.nowMs(self.io));
         try self.message_collectors.append(self.allocator, col);
         return col;
@@ -5093,6 +5112,7 @@ pub const Client = struct {
 
     pub fn createReactionCollector(self: *Client, options: collector_mod.ReactionCollectorOptions) !*collector_mod.ReactionCollector {
         const col = try self.allocator.create(collector_mod.ReactionCollector);
+        errdefer self.allocator.destroy(col);
         col.* = collector_mod.ReactionCollector.init(self.allocator, options, util.nowMs(self.io));
         try self.reaction_collectors.append(self.allocator, col);
         return col;
