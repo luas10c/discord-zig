@@ -2698,6 +2698,7 @@ pub const VoiceState = struct {
     guild_id: ?[]const u8 = null,
     channel_id: ?[]const u8 = null,
     user_id: []const u8 = "",
+    member: ?GuildMember = null,
     session_id: []const u8 = "",
     deaf: bool = false,
     mute: bool = false,

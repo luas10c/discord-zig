@@ -4127,7 +4127,7 @@ pub fn parseBody(comptime T: type, allocator: std.mem.Allocator, status_code: u1
     return schema.parse(T, allocator, body) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            std.log.warn("discord: non-JSON response body (status {d}, {d} bytes): {s}", .{ status_code, body.len, bodyPreview(body) });
+            std.log.warn("discord: invalid response body ({any}, status {d}, {d} bytes): {s}", .{ err, status_code, body.len, bodyPreview(body) });
             return error.InvalidResponseBody;
         },
     };
