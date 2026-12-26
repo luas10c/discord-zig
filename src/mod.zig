@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const version: std.SemanticVersion = .{ .major = 0, .minor = 2, .patch = 0 };
+pub const version: std.SemanticVersion = .{ .major = 0, .minor = 3, .patch = 0 };
 
 pub const fetch = @import("./fetch.zig");
 pub const client = @import("./client.zig");
